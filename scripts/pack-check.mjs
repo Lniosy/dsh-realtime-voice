@@ -14,7 +14,7 @@ const REQUIRED = [
   'package.json', 'cordis.patch.yml', 'lib/index.js', 'lib/ui.js', 'lib/client.js',
   'lib/assets/silero_vad_v5.onnx', 'lib/assets/vad.worklet.bundle.min.js',
   'lib/assets/ort-wasm-simd-threaded.mjs', 'lib/assets/ort-wasm-simd-threaded.wasm',
-  'LICENSE', 'README.md', 'README.zh.md', 'THIRD_PARTY_NOTICES.md',
+  'LICENSE', 'README.md', 'README.en.md', 'THIRD_PARTY_NOTICES.md',
 ]
 const AUDIO = new Set(['.wav', '.ogg', '.opus', '.webm', '.mp3', '.m4a', '.flac'])
 const KEYS = new Set(['.pem', '.key', '.p12', '.pfx'])
