@@ -1,0 +1,18 @@
+<!doctype html><html lang="zh"><meta charset="utf-8"><title>语音测试页</title>
+<h1>语音测试页</h1>
+<form role="search" onsubmit="event.preventDefault();out.textContent='search:'+this.q.value"><input name="q" placeholder="搜索"><button>搜索</button></form>
+<form method="post" action="/submit" onsubmit="event.preventDefault();out.textContent='submitted:'+this.city.value">
+  <label>姓名 <input name="who"></label>
+  <label>城市 <select name="city"><option value="bj">北京</option><option value="sh">上海</option></select></label>
+  <input type="password" name="pw" value="hunter2-secret" aria-label="密码">
+  <input name="card" autocomplete="cc-number" value="4111222233334444" aria-label="卡号">
+  <input name="code" autocomplete="one-time-code" value="907" aria-label="验证码">
+  <button type="submit">下一步</button>
+</form>
+<button id="safe" onclick="out.textContent='safe'">展开详情</button>
+<button id="del" onclick="out.textContent='deleted'"><svg width="10" height="10"><title>删除</title></svg></button>
+<textarea aria-label="消息" onkeydown="if(event.key==='Enter'){event.preventDefault();out.textContent='sent:'+this.value}"></textarea>
+<canvas id="c" width="80" height="40" role="button" aria-label="画布" onclick="out.textContent='canvas'"></canvas>
+<a href="second.html" target="_blank">新标签页</a>
+<output id="out">none</output><div style="height:3000px"></div>
+</html>
