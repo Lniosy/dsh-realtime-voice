@@ -261,7 +261,8 @@ export class VoiceController {
       signal.throwIfAborted()
       const { loop } = this.deps.config
       // Fixed for the whole instruction: a switch in the panel applies from the next one.
-      const confirm = this.access === 'full' ? { browser: 'never', desktop: 'never' } as const : this.deps.config.confirm
+      const access = this.access
+      const confirm = access === 'full' ? { browser: 'never', desktop: 'never' } as const : this.deps.config.confirm
       const hooks = {
         gate: (abort: AbortSignal) => this.gate(abort),
         confirm: async (request: Omit<ConfirmRequest, 'id'>, abort: AbortSignal) => await this.confirm(request, abort) !== false,
@@ -271,10 +272,10 @@ export class VoiceController {
           return (status: Exclude<EntryStatus, 'running'>, detail?: string) => { this.settleEntry(id, status, detail) }
         },
       }
-      const options = { ...loop, confirmBrowser: confirm.browser, confirmDesktop: confirm.desktop, platform: process.platform }
+      const options = { ...loop, confirmBrowser: confirm.browser, confirmDesktop: confirm.desktop, access, platform: process.platform }
       // With only the desktop selected there is nothing to route, so the session gets the instruction at once.
       const result = desktop && !browser
-        ? { completed: true, steps, message: await desktop.run(instruction, { ...hooks, policy: confirm.desktop }, signal) }
+        ? { completed: true, steps, message: await desktop.run(instruction, { ...hooks, policy: confirm.desktop, access }, signal) }
         : await runInstruction(instruction, this.history, { decide: this.deps.decide, browser, desktop, ...hooks }, options, signal, steps)
       remember(result.completed ? `done: ${result.message}` : `not completed: ${result.message}`)
       this.log(result.completed ? 'done' : 'notice', result.message)

@@ -6,7 +6,7 @@ import type { BrowserBackend } from '../src/browser/types.ts'
 import type { Config } from '../src/config.ts'
 import { VoiceController } from '../src/controller.ts'
 import type { Capability } from '../src/protocol.ts'
-import { VoiceError, abortable, sleep } from '../src/util.ts'
+import { VoiceError, abortable, sleep, stripThinking } from '../src/util.ts'
 import { call, facts, texts, until, vad } from './helpers.ts'
 
 const yes: Capability = { available: true, detail: 'ok' }
@@ -37,6 +37,7 @@ function setup(t: TestContext, decide: (request: DecideRequest, signal: AbortSig
   const chromium = new FakeBrowser('chromium', options.chromium ?? yes)
   const ego = new FakeBrowser('ego', options.ego ?? no)
   const programs: string[] = []
+  const desktopHooks: { access: string; policy: string }[] = []
   const controller = new VoiceController({
     config: { target: 'auto', access: options.access ?? 'ask', vad, loop: { maxSteps: 5, maxSnapshotChars: 1000 },
       confirm: { browser: 'risky', desktop: 'risky', byVoice: false, timeoutMs: 2000, ...options.confirm },
@@ -48,6 +49,7 @@ function setup(t: TestContext, decide: (request: DecideRequest, signal: AbortSig
     } },
     browsers: { chromium, ego },
     desktop: { status: () => options.desktop ?? no, sessions: () => [], run: async (instruction, hooks, signal) => {
+      desktopHooks.push({ access: hooks.access, policy: hooks.policy })
       for (const summary of (options.programs ?? [])) {
         if (!await hooks.confirm({ summary, reason: 'r' }, signal)) throw new VoiceError('DECLINED', 'declined', true)
         programs.push(summary)
@@ -58,7 +60,7 @@ function setup(t: TestContext, decide: (request: DecideRequest, signal: AbortSig
   })
   if (options.panel !== false) controller.subscribe(() => {})
   t.after(() => controller.dispose())
-  return { controller, chromium, ego, programs }
+  return { controller, chromium, ego, programs, desktopHooks }
 }
 /** Answers with one action per instruction, then done. */
 const once = (first: (prompt: string) => Decision) => (request: DecideRequest): Promise<Decision> =>
@@ -244,11 +246,28 @@ test('without an open panel a host question is left to the host', async (t) => {
 
 test('auto target hands desktop work over and reads the report', async (t) => {
   const prompts: string[] = []
-  const { controller } = setup(t, (request) => { prompts.push(request.prompt); return Promise.resolve(prompts.length === 1 ? call('desktop_task', { task: '打开计算器' }) : call('done', { message: 'ok' })) },
+  const { controller, desktopHooks } = setup(t, (request) => { prompts.push(request.prompt); return Promise.resolve(prompts.length === 1 ? call('desktop_task', { task: '打开计算器' }) : call('done', { message: 'ok' })) },
     { desktop: yes })
   controller.command('打开计算器')
   await until(() => controller.state().phase === 'idle')
   assert.match(prompts[1] ?? '', /report: 打开计算器/)
+  assert.deepEqual(desktopHooks, [{ access: 'ask', policy: 'risky' }])
+})
+
+test('the desktop target and desktop_task both receive the access captured at the start', async (t) => {
+  const direct = setup(t, () => assert.fail('the desktop target needs no routing model'), { desktop: yes, access: 'full' })
+  direct.controller.configure({ target: 'desktop' })
+  direct.controller.command('打开备忘录')
+  await until(() => direct.controller.state().phase === 'idle')
+  assert.deepEqual(direct.desktopHooks, [{ access: 'full', policy: 'never' }])
+
+  const routed = setup(t, (request) => Promise.resolve(request.prompt.includes('Report of the last desktop task') ? call('done', { message: 'ok' }) : call('desktop_task', { task: '打开计算器' })),
+    { desktop: yes, access: 'ask', confirm: { desktop: 'never' } })
+  routed.controller.command('打开计算器')
+  await until(() => routed.desktopHooks.length === 1)
+  routed.controller.configure({ access: 'full' })
+  await until(() => routed.controller.state().phase === 'idle')
+  assert.deepEqual(routed.desktopHooks, [{ access: 'ask', policy: 'never' }])
 })
 
 test('declining a desktop program ends the instruction', async (t) => {
@@ -318,4 +337,25 @@ test('abortable settles on abort even when the work ignores it', async () => {
   const pending = abortable(new Promise(() => {}), abort.signal)
   abort.abort(new Error('now'))
   await assert.rejects(pending, /now/)
+})
+
+test('complete thinking blocks are stripped, unclosed tags are kept', () => {
+  assert.equal(stripThinking('<thinking> </thinking>'), '')
+  assert.equal(stripThinking('先看\n<THINKING>\n计划\n</THINKING>\n已打开'), '先看\n\n已打开')
+  assert.equal(stripThinking('<think>plan</think>好了'), '好了')
+  assert.equal(stripThinking('结果 <thinking>未闭合'), '结果 <thinking>未闭合')
+  assert.equal(stripThinking('  已打开  '), '已打开')
+})
+
+test('thinking tags are stripped from a text reply and from the done message', async (t) => {
+  const spoken = setup(t, () => Promise.resolve({ text: '<thinking>plan</thinking>已打开', calls: [] }))
+  spoken.controller.command('打开')
+  await until(() => spoken.controller.state().phase === 'idle')
+  assert.match(texts(spoken.controller.state()), /done:已打开/)
+  assert.doesNotMatch(texts(spoken.controller.state()), /thinking/)
+
+  const finished = setup(t, () => Promise.resolve(call('done', { message: '<think> </think>' })))
+  finished.controller.command('打开')
+  await until(() => finished.controller.state().phase === 'idle')
+  assert.match(texts(finished.controller.state()), /done:完成 \/ done/)
 })

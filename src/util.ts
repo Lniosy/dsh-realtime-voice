@@ -22,6 +22,11 @@ export function clip(text: string, limit: number): string {
   return text.length <= limit ? text : `${text.slice(0, limit)}…`
 }
 
+/** Drop complete reasoning blocks that some models leave in ordinary text. Unclosed tags stay, so a real answer is kept. */
+export function stripThinking(text: string): string {
+  return text.replace(/<(thinking|think)>[\s\S]*?<\/\1>/gi, '').trim()
+}
+
 /** Reject as soon as `signal` aborts, whether or not `work` honours it. */
 export async function abortable<T>(work: Promise<T>, signal: AbortSignal): Promise<T> {
   signal.throwIfAborted()

@@ -1,8 +1,8 @@
 /** Observe → decide → act loop for one instruction. It owns no I/O, so every boundary can be replaced in tests. */
 import type { BrowserBackend } from '../browser/types.ts'
 import type { DesktopPolicy } from '../desktop/policy.ts'
-import type { ConfirmRequest, EntryStatus } from '../protocol.ts'
-import { VoiceError, clip, errorText, sleep } from '../util.ts'
+import type { Access, ConfirmRequest, EntryStatus } from '../protocol.ts'
+import { VoiceError, clip, errorText, sleep, stripThinking } from '../util.ts'
 import {
   actionSchemas, browserRisk, describeAction, fingerprint, parseAction,
   type Action, type ActionSchema, type ElementFacts,
@@ -25,6 +25,7 @@ export interface DesktopHooks {
   confirm(request: Omit<ConfirmRequest, 'id' | 'choices'>, signal: AbortSignal): Promise<boolean>
   action: LoopDeps['action']
   readonly policy: DesktopPolicy
+  readonly access: Access
 }
 
 export interface DesktopRunner {
@@ -56,6 +57,7 @@ export interface LoopOptions {
   readonly maxSnapshotChars: number
   readonly confirmBrowser: 'risky' | 'always' | 'never'
   readonly confirmDesktop: DesktopPolicy
+  readonly access: Access
   readonly platform: string
 }
 
@@ -106,7 +108,7 @@ export async function runInstruction(
     const decision = await deps.decide({ system, prompt: buildPrompt(instruction, history, steps, observation, step, options.maxSteps), tools }, signal)
     signal.throwIfAborted()
     if (decision.calls.length === 0) {
-      const message = decision.text.trim()
+      const message = stripThinking(decision.text)
       if (message !== '') return { message: clip(message, 600), completed: true, steps }
       if (++failures >= MAX_CONSECUTIVE_FAILURES) break
       steps.push('error: no tool was called; call a tool')
@@ -119,7 +121,10 @@ export async function runInstruction(
         failures++
         break
       }
-      if (action.type === 'done') return { message: action.message, completed: true, steps }
+      if (action.type === 'done') {
+        const message = stripThinking(action.message)
+        return { message: message === '' ? '完成 / done' : message, completed: true, steps }
+      }
       const key = `${call.name} ${call.arguments}`
       if (last && last.line === key && last.step < step && last.observation === observation) {
         return { message: `已执行，重复操作没有产生变化：${steps.at(-1) ?? ''} / done; repeating it changed nothing`, completed: true, steps }
@@ -190,7 +195,7 @@ async function act(action: Exclude<Action, { type: 'done' }>, instruction: strin
     settle = deps.action(label())
     let desktopOutput: string | undefined
     if (action.type === 'wait') await sleep(action.ms, signal)
-    else if (action.type === 'desktop') desktopOutput = await (deps.desktop as DesktopRunner).run(action.task, { gate: deps.gate, confirm: deps.confirm, action: deps.action, policy: options.confirmDesktop }, signal)
+    else if (action.type === 'desktop') desktopOutput = await (deps.desktop as DesktopRunner).run(action.task, { gate: deps.gate, confirm: deps.confirm, action: deps.action, policy: options.confirmDesktop, access: options.access }, signal)
     else await (deps.browser as BrowserBackend).perform(action, signal)
     settle('ok')
     return { ok: true, line: `${label()} → ok`, ...desktopOutput === undefined ? {} : { desktopOutput } }

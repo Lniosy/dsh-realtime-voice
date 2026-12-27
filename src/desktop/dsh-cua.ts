@@ -14,7 +14,7 @@ import type {} from '@deepseek-ai/dsh-tools'
 import type { AskUserQuestionAnswer, AskUserQuestionItem } from '@deepseek-ai/dsh-user-questions/types'
 import type { DesktopHooks, DesktopRunner } from '../agent/loop.ts'
 import type { Capability, ConfirmRequest, SessionChoice } from '../protocol.ts'
-import { VoiceError, clip, errorText, redact } from '../util.ts'
+import { VoiceError, clip, errorText, redact, stripThinking } from '../util.ts'
 import { ElementLabels, describeOperation, judgeOperation, leavesComputerUse, type DesktopOperation } from './policy.ts'
 
 const TOOL = 'cua_run_code'
@@ -86,7 +86,7 @@ export class DesktopBackend implements DesktopRunner {
       const { active } = this
       if (!active || active.agent.session !== session || active.turn === undefined) return
       if (event.type === 'assistant/message' && event.data.turn === active.turn) {
-        const text = event.data.message.content.map(block => block.type === 'text' ? block.text : '').join('').trim()
+        const text = stripThinking(event.data.message.content.map(block => block.type === 'text' ? block.text : '').join(''))
         if (text !== '') active.text = text
       } else if (event.type === 'turn/end' && event.data.turn === active.turn) {
         const { reason } = event.data
@@ -97,7 +97,7 @@ export class DesktopBackend implements DesktopRunner {
     ctx.on('tools/pre-execute', async (exec, next) => {
       const { active } = this
       if (!active || active.turn === undefined || exec.agent !== active.agent) return await next()
-      if (active.hooks.policy === 'never') {
+      if (active.hooks.access === 'full') {
         // Full access: only speech holds an action back. The permissions of the session itself still apply.
         await active.hooks.gate(AbortSignal.any([active.signal, exec.signal]))
         const text = exec.name === TOOL ? undefined : exec.parent === undefined ? `工具：${exec.name}`
@@ -130,7 +130,7 @@ export class DesktopBackend implements DesktopRunner {
       if (!active || active.turn === undefined || request.agent !== active.agent || request.questions.length !== 1 || !question) return await next()
       const choices = consentChoices(question)
       if (!choices) return await next()
-      if (active.hooks.policy === 'never') {
+      if (active.hooks.access === 'full') {
         // Granted for this session only, so switching back to asking takes effect in the next session.
         const grant = ['Allow for this session', 'Allow', 'Got it'].find(id => choices.some(choice => choice.id === id))
         if (grant !== undefined) return { answers: [{ id: question.id, selected: [grant] }] } satisfies AskUserQuestionAnswer
@@ -207,7 +207,7 @@ export class DesktopBackend implements DesktopRunner {
     if (!status.available || !agent) throw new VoiceError('DESKTOP_UNAVAILABLE', status.detail, true)
     if (agent.status !== 'idle' || this.active) throw new VoiceError('SESSION_BUSY', '所选会话正在运行，请等待或选择其他会话 / the selected session is busy', true)
 
-    const message = createUserMessage({ content: [{ type: 'text', text: `${instruction}\n\n（语音指令。${hooks.policy === 'never' ? '' : RESTRICTED}${GUIDE}）` }], source: { kind: 'user' } })
+    const message = createUserMessage({ content: [{ type: 'text', text: `${instruction}\n\n（语音指令。${hooks.access === 'full' ? '' : RESTRICTED}${GUIDE}）` }], source: { kind: 'user' } })
     const { promise, resolve } = Promise.withResolvers<TurnEnd>()
     const active: ActiveTurn = { agent, messageId: message.id, instruction, hooks, signal, labels: new ElementLabels(), trusted: false, turn: undefined, text: '', refused: undefined, end: resolve }
     this.active = active

@@ -10,7 +10,7 @@ const live = (): AbortSignal => new AbortController().signal
 const settle = (): Promise<void> => new Promise((resolve) => { setTimeout(resolve, 5) })
 
 const hooks = (answer: boolean | (() => Promise<boolean>) = true, asked: string[] = []): DesktopHooks => ({
-  gate: () => Promise.resolve(), action: () => () => {}, policy: 'risky',
+  gate: () => Promise.resolve(), action: () => () => {}, policy: 'risky', access: 'ask',
   confirm: (request) => { asked.push(request.summary); return typeof answer === 'function' ? answer() : Promise.resolve(answer) } })
 const noPanel: AskInPanel = () => Promise.resolve(undefined)
 const make = (h: { ctx: Context }, id: string | null = null, platform: NodeJS.Platform = 'darwin', ask: AskInPanel = noPanel) => new DesktopBackend(h.ctx, () => id, ask, platform)
@@ -44,7 +44,7 @@ test('an instruction is one user turn of the newest root session, and returns it
   const result = make(h).run('打开备忘录', hooks(), live())
   assert.match(h.sent[0]?.content[0]?.text ?? '', /^打开备忘录\n/)
   assert.deepEqual(h.sent[0]?.source, { kind: 'user' })
-  h.claim(); h.say('先看看'); h.say('别的回合', 6); h.end('completed', 6); h.say('已打开'); h.end()
+  h.claim(); h.say('先看看'); h.say('别的回合', 6); h.end('completed', 6); h.say('已打开'); h.say('<thinking> </thinking>'); h.end()
   assert.equal(await result, '已打开')
 })
 
@@ -128,7 +128,7 @@ test('application access is asked in the panel and passes on exactly the chosen 
 test('full access grants app access for the session and runs every operation without a prompt', async () => {
   const h = host()
   const asked: string[] = [], shown: string[] = []
-  const result = make(h, null, 'darwin', () => assert.fail('must not ask')).run('给张三发消息', { ...hooks(true, asked), policy: 'never', action: (text) => { shown.push(text); return () => {} } }, live())
+  const result = make(h, null, 'darwin', () => assert.fail('must not ask')).run('给张三发消息', { ...hooks(true, asked), policy: 'never', access: 'full', action: (text) => { shown.push(text); return () => {} } }, live())
   h.claim()
   assert.deepEqual(await h.question(), { answers: [{ id: 'cua-app-access', selected: ['Allow for this session'] }] })
   for (const [method, params] of [['getState', {}], ['paste', { text: '你好' }], ['pressKey', { key: 'Return' }]] as const) assert.equal((await h.op(method, params)).kind, 'allow')
@@ -136,6 +136,23 @@ test('full access grants app access for the session and runs every operation wit
   assert.deepEqual(shown, ['桌面：输入 “你好”', '桌面：按键 Return'])
   assert.equal(await h.question({ id: 'other', intent: undefined }), 'host', 'questions of the model still reach the user')
   assert.equal(await h.question({ id: 'shell-approval' }), 'host', 'approvals of other tools are never granted here')
+  h.end(); await result
+})
+
+test('ask with never still restricts tools and asks app consent, but does not prompt for Return', async () => {
+  const h = host()
+  const asked: string[] = []
+  const seen: string[][] = []
+  const result = make(h, null, 'darwin', (request) => { seen.push([request.summary, ...(request.choices ?? []).map(choice => choice.id)]); return Promise.resolve('Allow for this session') })
+    .run('打开备忘录', { ...hooks(true, asked), policy: 'never' }, live())
+  assert.match(h.sent[0]?.content[0]?.text ?? '', /只能使用 cua_run_code/)
+  h.claim()
+  assert.equal((await h.exec({ name: 'bash' })).kind, 'deny')
+  assert.equal((await h.exec({ arguments: { code: 'const cp = await import("node:child_process")', description: 'd' } })).kind, 'deny')
+  assert.deepEqual(await h.question(), { answers: [{ id: 'cua-app-access', selected: ['Allow for this session'] }] })
+  assert.deepEqual(seen, [['允许操作“微信”', 'Always allow', 'Allow for this session', 'Deny']])
+  assert.equal((await h.op('pressKey', { key: 'Return' })).kind, 'allow')
+  assert.deepEqual(asked, [])
   h.end(); await result
 })
 

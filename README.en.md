@@ -123,7 +123,7 @@ Desktop rules are applied to each operation a program actually performs. Default
 - typing into a password field, or typing text that contains a line break;
 - operations the plugin does not know.
 
-`mutating` confirms every operation that does more than observe. `never` turns desktop confirmation off, and desktop turns then behave as under `full`, including tools and app consent.
+`mutating` confirms every operation that does more than observe. `never` only turns off per-operation desktop prompts; the turn may still only use `cua_run_code`, and app consent is still asked in the voice panel.
 
 DSH's consent for using an app also appears in the voice panel. A grant made for the session, including one made automatically under `full`, stays for that session.
 
