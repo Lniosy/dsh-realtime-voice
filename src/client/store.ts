@@ -174,5 +174,6 @@ export class VoiceClient {
   answer(id: string, answer: boolean | string): void { void this.post('confirm', { id, answer }).catch((error: unknown) => { this.fail(error) }) }
   say(text: string): void { this.send('text', { text }) }
   choose(patch: { target?: Target; access?: Access; sessionId?: string | null }): void { void this.post('settings', patch).catch((error: unknown) => { this.fail(error) }) }
+  enableFast(): void { void this.post('fast-permissions', {}).catch((error: unknown) => { this.fail(error) }) }
   clearError(): void { this.set({ error: null }) }
 }

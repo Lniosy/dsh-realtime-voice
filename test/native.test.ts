@@ -63,7 +63,7 @@ function fakeHelper(options: FakeOptions = {}) {
           stdout.write(`${JSON.stringify({ id: req.id, error: { code: 'STALE_VIEW', message: 'changed' } })}\n`)
           return
         }
-        if (req.method === 'status') {
+        if (req.method === 'status' || req.method === 'requestPermissions') {
           stdout.write(`${JSON.stringify({ id: req.id, result: { accessibility: options.accessibility !== false, screenRecording: options.screenRecording !== false } })}\n`)
           return
         }
@@ -191,5 +191,72 @@ test('unavailable methods reject with NOT_ACTED and do not throw from status', a
   const desktop = createNativeDesktop({ platform: 'linux' })
   assert.equal(desktop.status().available, false)
   await assert.rejects(() => desktop.apps(live()), (error: unknown) => error instanceof VoiceError && error.code === 'NOT_ACTED')
+  await desktop.dispose()
+})
+
+test('stdout split inside a Chinese character still parses', async () => {
+  const stdin = new PassThrough()
+  const stdout = new PassThrough()
+  const emitter = new EventEmitter()
+  const child: NativeChild = {
+    stdin, stdout, kill: () => true,
+    on: (event, listener) => { emitter.on(event, listener as never); return child },
+  }
+  stdin.on('data', (chunk: Buffer) => {
+    const req = JSON.parse(chunk.toString('utf8').trim()) as { id: number; method: string }
+    const body = Buffer.from(`${JSON.stringify({ id: req.id, result: req.method === 'status' ? { accessibility: true, screenRecording: true } : [{ name: '微信', bundleId: 'com.tencent.xinWeChat', names: ['微信'] }] })}\n`, 'utf8')
+    const cut = body.indexOf(Buffer.from('微'))
+    if (req.method === 'apps' && cut >= 0) { stdout.write(body.subarray(0, cut + 1)); stdout.write(body.subarray(cut + 1)); return }
+    stdout.write(body)
+  })
+  const desktop = createNativeDesktop({ spawn: () => child, platform: 'darwin', binary: '/fake', timeoutMs: 500 })
+  const apps = await desktop.apps(live())
+  assert.equal(apps[0]?.name, '微信')
+  await desktop.dispose()
+})
+
+test('a status probe failure before an action is NOT_ACTED', async () => {
+  const { desktop } = make({ crashOn: 'status' })
+  await assert.rejects(() => desktop.click('v1', 1, {}, live()), (error: unknown) => error instanceof VoiceError && error.code === 'NOT_ACTED')
+  await desktop.dispose()
+})
+
+test('an old helper exit does not drop a newer process', async () => {
+  const first = fakeHelper({ crashOn: 'apps' })
+  const second = fakeHelper()
+  let n = 0
+  const desktop = createNativeDesktop({ spawn: () => (++n === 1 ? first.child : second.child), platform: 'darwin', binary: '/fake', timeoutMs: 500 })
+  await assert.rejects(() => desktop.apps(live()))
+  const apps = await desktop.apps(live())
+  first.close()
+  assert.equal((await desktop.apps(live())).length, 1)
+  assert.equal(apps[0]?.bundleId, 'com.tencent.xinWeChat')
+  await desktop.dispose()
+})
+
+test('status recovers after a later probe sees accessibility', async () => {
+  let granted = false
+  const desktop = createNativeDesktop({
+    platform: 'darwin', binary: '/fake', timeoutMs: 500,
+    spawn: () => fakeHelper({ accessibility: granted, screenRecording: true }).child,
+  })
+  desktop.status()
+  await new Promise(resolve => { setTimeout(resolve, 40) })
+  assert.equal(desktop.status().available, false)
+  granted = true
+  await new Promise(resolve => { setTimeout(resolve, 3100) })
+  desktop.status()
+  await new Promise(resolve => { setTimeout(resolve, 40) })
+  assert.equal(desktop.status().available, true)
+  await desktop.dispose()
+})
+
+test('stdin errors are ignored', async () => {
+  const fake = fakeHelper()
+  fake.child.stdin?.on('error', () => {})
+  const desktop = createNativeDesktop({ spawn: () => fake.child, platform: 'darwin', binary: '/fake', timeoutMs: 500 })
+  await desktop.apps(live())
+  fake.child.stdin?.emit('error', Object.assign(new Error('write EPIPE'), { code: 'EPIPE' }))
+  await desktop.apps(live())
   await desktop.dispose()
 })

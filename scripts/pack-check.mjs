@@ -77,7 +77,8 @@ function checkContent(path, content, problems) {
 }
 
 async function check(work) {
-  await pnpm(['pack', '--pack-destination', work])
+  // pnpm pack clears the executable bit; npm pack keeps it, which the helper needs.
+  await run('npm', ['pack', '--pack-destination', work], { cwd: root, maxBuffer: 16 * 1024 * 1024 })
   const tarballs = (await readdir(work)).filter(name => name.endsWith('.tgz'))
   if (tarballs.length !== 1) throw new Error(`expected one tarball from pnpm pack, found ${tarballs.length}`)
   const [tarball] = tarballs
@@ -102,8 +103,22 @@ async function check(work) {
     checkManifest(JSON.parse(await readFile(join(work, 'out', 'package', 'package.json'), 'utf8')), files, problems)
   }
   if (files.has('lib/voice-helper')) {
-    const helper = await stat(join(work, 'out', 'package', 'lib', 'voice-helper'))
+    const helperPath = join(work, 'out', 'package', 'lib', 'voice-helper')
+    const helper = await stat(helperPath)
     if (helper.size < 1024) problems.push('lib/voice-helper: file is too small to be a native binary')
+    if ((helper.mode & 0o111) === 0) problems.push('lib/voice-helper: executable bit is missing')
+    const bytes = await readFile(helperPath)
+    const magic = bytes.readUInt32BE(0)
+    const fat = magic === 0xcafebabe || magic === 0xbebafeca
+    const arches = new Set()
+    if (fat) {
+      const count = magic === 0xcafebabe ? bytes.readUInt32BE(4) : bytes.readUInt32LE(4)
+      for (let i = 0; i < count; i++) {
+        const cpu = magic === 0xcafebabe ? bytes.readUInt32BE(8 + i * 20) : bytes.readUInt32LE(8 + i * 20)
+        arches.add(cpu)
+      }
+    }
+    if (!arches.has(0x01000007) || !arches.has(0x0100000c)) problems.push('lib/voice-helper: binary must contain x86_64 and arm64')
   }
   return { problems, count: files.size, size }
 }

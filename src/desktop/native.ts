@@ -1,7 +1,8 @@
 /** Long-lived native helper that observes the front window and performs one action. */
 import { spawn as nodeSpawn } from 'node:child_process'
-import { existsSync } from 'node:fs'
+import { chmodSync, existsSync, statSync } from 'node:fs'
 import { dirname, join } from 'node:path'
+import { StringDecoder } from 'node:string_decoder'
 import { fileURLToPath } from 'node:url'
 import { VoiceError } from '../util.ts'
 import type { FastDesktop, FastView, InstalledApp } from './fast-types.ts'
@@ -21,6 +22,10 @@ export interface NativeDesktopOptions {
   readonly spawn?: (binary: string) => NativeChild
 }
 
+export interface NativeDesktop extends FastDesktop {
+  requestPermissions(): Promise<void>
+}
+
 interface HelperError { readonly code: string; readonly message: string }
 interface Pending {
   readonly action: boolean
@@ -31,6 +36,7 @@ interface Pending {
 }
 
 const DEFAULT_TIMEOUT_MS = 4000
+const PROBE_EVERY_MS = 3000
 
 const defaultBinary = (): string => {
   const here = dirname(fileURLToPath(import.meta.url))
@@ -43,18 +49,24 @@ const unavailable = (detail: string): { available: boolean; detail: string } => 
 const stdinOpen = (stdin: NodeJS.WritableStream | null): stdin is NodeJS.WritableStream =>
   stdin !== null && !('destroyed' in stdin && (stdin as { destroyed?: boolean }).destroyed === true)
 
-export function createNativeDesktop(options: NativeDesktopOptions = {}): FastDesktop {
+export function createNativeDesktop(options: NativeDesktopOptions = {}): NativeDesktop {
   const platform = options.platform ?? process.platform
   const binary = options.binary ?? defaultBinary()
   const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS
-  const spawn = options.spawn ?? ((path: string) => nodeSpawn(path, [], { stdio: ['pipe', 'pipe', 'pipe'] }))
+  const spawn = options.spawn ?? ((path: string) => {
+    try { if ((statSync(path).mode & 0o111) === 0) chmodSync(path, 0o755) } catch { /* Spawn reports a missing helper. */ }
+    return nodeSpawn(path, [], { stdio: ['pipe', 'pipe', 'ignore'] })
+  })
 
   let child: NativeChild | undefined
   let buffer = ''
+  let decoder = new StringDecoder('utf8')
   let nextId = 1
   let disposed = false
   let starting: Promise<void> | undefined
   let permission: { accessibility: boolean; screenRecording: boolean } | undefined
+  let lastProbeAt = 0
+  let probing = false
   const pending = new Map<number, Pending>()
 
   const detailNow = (): { available: boolean; detail: string } => {
@@ -79,9 +91,11 @@ export function createNativeDesktop(options: NativeDesktopOptions = {}): FastDes
     pending.clear()
   }
 
-  const dropChild = (): void => {
+  const dropChild = (proc?: NativeChild): void => {
+    if (proc && child !== proc) return
     child = undefined
     buffer = ''
+    decoder = new StringDecoder('utf8')
     starting = undefined
   }
 
@@ -105,8 +119,10 @@ export function createNativeDesktop(options: NativeDesktopOptions = {}): FastDes
   }
 
   const attach = (proc: NativeChild): void => {
+    proc.stdin?.on('error', () => { /* A closed helper must not raise EPIPE into the host. */ })
     proc.stdout?.on('data', (chunk: Buffer | string) => {
-      buffer += typeof chunk === 'string' ? chunk : chunk.toString('utf8')
+      if (child !== proc) return
+      buffer += typeof chunk === 'string' ? chunk : decoder.write(chunk)
       for (;;) {
         const cut = buffer.indexOf('\n')
         if (cut < 0) break
@@ -116,13 +132,20 @@ export function createNativeDesktop(options: NativeDesktopOptions = {}): FastDes
       }
     })
     proc.on('error', (error) => {
+      if (child !== proc) return
       failPending(true, error.message)
-      dropChild()
+      dropChild(proc)
     })
     proc.on('exit', () => {
+      if (child !== proc) return
       failPending(true, '本地桌面助手已退出 / the native helper exited')
-      dropChild()
+      dropChild(proc)
     })
+  }
+
+  const stopProc = (proc: NativeChild): void => {
+    try { proc.stdin?.end() } catch { /* already closed */ }
+    try { proc.kill('SIGTERM') } catch { /* already gone */ }
   }
 
   const ensure = async (): Promise<NativeChild> => {
@@ -185,7 +208,6 @@ export function createNativeDesktop(options: NativeDesktopOptions = {}): FastDes
           : new VoiceError('TIMEOUT', '本地桌面助手超时 / helper timed out'))
         write(proc, { id: nextId++, method: 'cancel', params: { id } })
       }, timeoutMs)
-      // Mark written before the pipe emits, so a synchronous crash still counts as an in-flight action.
       item.written = true
       if (!write(proc, { id, method, params })) {
         item.written = false
@@ -199,10 +221,47 @@ export function createNativeDesktop(options: NativeDesktopOptions = {}): FastDes
     }
   }
 
-  const probe = async (signal: AbortSignal, needAX: boolean): Promise<void> => {
+  const readStatus = async (signal: AbortSignal): Promise<void> => {
     const result = await request('status', {}, signal, false) as { accessibility?: unknown; screenRecording?: unknown }
     permission = { accessibility: result.accessibility === true, screenRecording: result.screenRecording === true }
-    if (needAX && !permission.accessibility) throw new VoiceError('NOT_ACTED', '未授予辅助功能权限 / Accessibility permission is not granted')
+  }
+
+  const probe = async (signal: AbortSignal, needAX: boolean): Promise<void> => {
+    try { await readStatus(signal) }
+    catch (error) {
+      if (signal.aborted) throw error
+      throw new VoiceError('NOT_ACTED', error instanceof Error ? error.message : String(error))
+    }
+    if (needAX && permission && !permission.accessibility) throw new VoiceError('NOT_ACTED', '未授予辅助功能权限 / Accessibility permission is not granted')
+  }
+
+  const backgroundProbe = (): void => {
+    if (probing || disposed || platform !== 'darwin') return
+    if (!options.spawn && !existsSync(binary)) return
+    const now = Date.now()
+    if (now - lastProbeAt < PROBE_EVERY_MS) return
+    lastProbeAt = now
+    probing = true
+    const proc = spawn(binary)
+    proc.stdin?.on('error', () => {})
+    let local = ''
+    const localDecoder = new StringDecoder('utf8')
+    const done = (): void => { probing = false; stopProc(proc) }
+    proc.stdout?.on('data', (chunk: Buffer | string) => {
+      local += typeof chunk === 'string' ? chunk : localDecoder.write(chunk)
+      const cut = local.indexOf('\n')
+      if (cut < 0) return
+      try {
+        const message = JSON.parse(local.slice(0, cut)) as { result?: { accessibility?: unknown; screenRecording?: unknown } }
+        permission = { accessibility: message.result?.accessibility === true, screenRecording: message.result?.screenRecording === true }
+      } catch { /* Keep the previous permission snapshot. */ }
+      done()
+    })
+    proc.on('exit', () => { probing = false })
+    proc.on('error', () => { probing = false })
+    try { proc.stdin?.write(`${JSON.stringify({ id: 1_000_000, method: 'status', params: {} })}\n`) }
+    catch { done() }
+    setTimeout(done, 1500)
   }
 
   const viewOf = (value: unknown): FastView => {
@@ -212,7 +271,19 @@ export function createNativeDesktop(options: NativeDesktopOptions = {}): FastDes
   }
 
   return {
-    status: () => detailNow(),
+    status: () => {
+      const detail = detailNow()
+      if (!detail.available || permission === undefined) backgroundProbe()
+      return detail
+    },
+    async requestPermissions() {
+      const signal = new AbortController().signal
+      await request('requestPermissions', {}, signal, false)
+      const proc = child
+      if (proc) { stopProc(proc); dropChild(proc) }
+      permission = undefined
+      await readStatus(signal)
+    },
     async apps(signal) {
       await probe(signal, false)
       const result = await request('apps', {}, signal, false)

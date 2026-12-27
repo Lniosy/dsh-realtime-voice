@@ -49,6 +49,7 @@ if (process.platform === 'darwin') {
       join(root, 'native', 'voice-helper.m'), '-o', helper,
       '-framework', 'AppKit', '-framework', 'ApplicationServices', '-framework', 'ScreenCaptureKit',
       '-framework', 'Vision', '-framework', 'CoreImage', '-framework', 'CoreMedia', '-framework', 'CoreVideo',
+      '-framework', 'Carbon',
     ])
     await run('codesign', ['--force', '--sign', '-', helper])
   } catch (error) {

@@ -126,7 +126,8 @@ export class VoiceController {
       phase, target: this.target, access: this.access, sessionId: this.session, sessions: this.deps.desktop.sessions(), entries: this.entries,
       confirm: this.pending?.request ?? null, vad: this.deps.config.vad, speculative: this.deps.config.asr.speculative !== false,
       timings: this.timings,
-      capabilities: { asr: this.deps.recognizer.status(), ...this.probed, desktop: this.deps.desktop.status() },
+      capabilities: { asr: this.deps.recognizer.status(), ...this.probed, desktop: this.deps.desktop.status(),
+        fast: this.deps.fast?.status() ?? { available: false, detail: '快速操作不可用 / fast control is unavailable' } },
     }
   }
 
@@ -596,6 +597,12 @@ export class VoiceController {
     this.latestView = undefined
     this.setSpeaking(false)
     this.run?.controller.abort(error)
+    this.publish()
+  }
+
+  async requestFastPermissions(): Promise<void> {
+    const fast = this.deps.fast as (FastDesktop & { requestPermissions?: () => Promise<void> }) | undefined
+    await fast?.requestPermissions?.()
     this.publish()
   }
 

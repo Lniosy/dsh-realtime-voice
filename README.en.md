@@ -92,6 +92,8 @@ A desktop instruction is sent as a normal message to a DSH session: the one sele
 
 When the local fast desktop helper is available and the target is Automatic or Desktop apps, a panel instruction first takes the fast path: if the whole sentence opens or switches to one installed app, that app is opened with no model call; otherwise the front window is observed, one short model call runs, and one action is taken. Multi-step work, search and navigation hand back to the usual desktop or browser path. Messages, speech or forwards to a named person, and payments or transfers skip the fast path so the slow path can check the recipient. With `access: ask`, the fast path may only open an app.
 
+Fast control needs Accessibility and Screen Recording for the host app that contains the plugin, usually DeepSeek Harness, under System Settings → Privacy & Security. When those permissions are missing, the panel shows a short note and an Enable fast control button. That button is the only place that asks the system for permission. Without the permission, voice and the usual desktop and browser paths keep working as before.
+
 The model works from a screenshot of the window plus a list of its controls with positions, through a helper (`lib/ui.js`) that its programs import. For apps with a poor accessibility tree, the session's model therefore needs image input.
 
 With `registerTools` on, Agents also get `realtime_voice_status` and `realtime_voice_run`. The latter controls the browser only.

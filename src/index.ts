@@ -10,6 +10,7 @@ import { EgoBackend } from './browser/ego.ts'
 import type { Config as PluginConfig } from './config.ts'
 import { VoiceController } from './controller.ts'
 import { DesktopBackend } from './desktop/dsh-cua.ts'
+import { createNativeDesktop } from './desktop/native.ts'
 import { registerRoutes } from './server.ts'
 import { createRecognizer } from './voice/asr-local.ts'
 
@@ -28,7 +29,7 @@ export function apply(ctx: Context, config: PluginConfig): void {
     recognizer: createRecognizer(() => ctx.get('speechToText'), config.asr),
     browsers: { chromium: new ChromiumBackend(config.chromium, dataDir), ego: new EgoBackend(config.ego) },
     decide: createDecide(ctx, config.model),
-    // LEAD: pass fast: native FastDesktop when the helper is available.
+    fast: createNativeDesktop(),
   })
   holder.controller = controller
   ctx.effect(() => () => controller.dispose(), 'realtime-voice: controller')

@@ -118,6 +118,11 @@ export function registerRoutes(ctx: Context, controller: VoiceController): void 
     json(res, 202, { ok: true })
   })
   route('/api/stop', async (req, res) => { await readJson(req); controller.stop(); json(res, 200, { ok: true }) })
+  route('/api/fast-permissions', async (req, res) => {
+    await readJson(req)
+    await controller.requestFastPermissions()
+    json(res, 200, { ok: true, fast: controller.state().capabilities.fast })
+  })
   route('/api/confirm', async (req, res) => {
     const { id, answer } = await readJson(req)
     if (typeof id !== 'string' || (typeof answer !== 'boolean' && typeof answer !== 'string')) throw new HttpError(400, 'id and answer are required')

@@ -6,6 +6,8 @@ const zh = {
   auto: '自动', chromium: '通用浏览器', ego: 'ego 浏览器', desktop: '桌面应用', placeholder: '也可以直接输入指令', send: '执行', empty: '打开麦克风，说出要做的事。说“停”可立即停止。',
   confirmTitle: '需要你确认', program: '查看详情', asr: '语音识别', dismiss: '关闭', busy: '运行中',
   desktopHint: '首次操作某个应用时会请你授权一次；选“始终允许”后不再询问。',
+  enableFast: '开启快速操作',
+  fastPermission: '快速操作需要在系统设置中允许 DeepSeek Harness 使用辅助功能和屏幕录制。',
   'mic-denied': '麦克风权限被拒绝，请在系统或浏览器设置中允许。', 'mic-missing': '没有找到麦克风。', 'mic-ended': '麦克风已断开。',
 }
 export type TextKey = keyof typeof zh
@@ -17,6 +19,8 @@ const en: Record<TextKey, string> = {
   auto: 'Automatic', chromium: 'Browser', ego: 'ego browser', desktop: 'Desktop apps', placeholder: 'Or type an instruction', send: 'Run', empty: 'Turn on the microphone and say what to do. Say “stop” to stop at once.',
   confirmTitle: 'Confirmation needed', program: 'Show details', asr: 'Speech recognition', dismiss: 'Dismiss', busy: 'running',
   desktopHint: 'The first time an app is used you are asked for access. Choose “Always allow” to be asked only once.',
+  enableFast: 'Enable fast control',
+  fastPermission: 'Fast control needs DeepSeek Harness allowed under Accessibility and Screen Recording.',
   'mic-denied': 'Microphone access was denied. Allow it in the system or browser settings.', 'mic-missing': 'No microphone was found.', 'mic-ended': 'The microphone was disconnected.',
 }
 export function t(key: TextKey): string {

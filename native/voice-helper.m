@@ -6,6 +6,7 @@
 #import <CoreImage/CoreImage.h>
 #import <CoreMedia/CoreMedia.h>
 #import <CoreVideo/CoreVideo.h>
+#import <Carbon/Carbon.h>
 #import <libproc.h>
 #import <sys/sysctl.h>
 #import <mach/mach_time.h>
@@ -18,8 +19,11 @@
 static const NSTimeInterval kAXDeadline = 0.250;
 static const float kAXMessageTimeout = 0.04f;
 static const NSUInteger kMaxElements = 250;
-static const NSUInteger kFewLabels = 8;
+static const NSUInteger kFewLabels = 20;
 static const CGFloat kFrameSlop = 2.0;
+static const CGFloat kMaxCaptureSide = 3000;
+static const float kAXPressTimeout = 2.0f;
+static const NSUInteger kUnicodeChunk = 20;
 
 static dispatch_queue_t gWork;
 static dispatch_queue_t gWrite;
@@ -38,6 +42,7 @@ static pid_t gViewPid = 0;
 static CGWindowID gViewWindow = 0;
 static CGRect gViewFrame;
 static NSString *gViewId;
+static CGFloat gCaptureScale = 2.0;
 
 static void writeJSON(NSDictionary *obj) {
   dispatch_sync(gWrite, ^{
@@ -288,30 +293,89 @@ static AXUIElementRef copyAXWindow(pid_t pid, CGRect frame) {
   }
   AXUIElementRef chosen = NULL;
   if (best && bestScore < 24) chosen = (AXUIElementRef)CFRetain(best);
-  else {
-    AXUIElementRef focused = (__bridge AXUIElementRef)axCopy(app, kAXFocusedWindowAttribute);
-    if (focused) chosen = (AXUIElementRef)CFRetain(focused);
-  }
   CFRelease(app);
   return chosen;
+}
+
+static id axMultiValue(NSArray *values, NSUInteger index) {
+  if (index >= values.count) return nil;
+  id value = values[index];
+  if (!value || value == [NSNull null]) return nil;
+  if (CFGetTypeID((__bridge CFTypeRef)value) == AXValueGetTypeID()) return value;
+  if ([value isKindOfClass:[NSString class]] || [value isKindOfClass:[NSArray class]] || [value isKindOfClass:[NSNumber class]]) return value;
+  return nil;
+}
+
+static BOOL axLoad(AXUIElementRef el, NSString **roleOut, NSString **subOut, CGRect *boxOut, BOOL *hasBox,
+                   NSString **title, NSString **desc, NSString **help, NSString **value, NSArray **children) {
+  NSArray *attrs = @[
+    (__bridge NSString *)kAXRoleAttribute, (__bridge NSString *)kAXSubroleAttribute,
+    (__bridge NSString *)kAXPositionAttribute, (__bridge NSString *)kAXSizeAttribute,
+    (__bridge NSString *)kAXTitleAttribute, (__bridge NSString *)kAXDescriptionAttribute,
+    (__bridge NSString *)kAXHelpAttribute, (__bridge NSString *)kAXValueAttribute,
+    (__bridge NSString *)kAXChildrenAttribute,
+  ];
+  CFArrayRef raw = NULL;
+  if (AXUIElementCopyMultipleAttributeValues(el, (__bridge CFArrayRef)attrs, 0, &raw) != kAXErrorSuccess || !raw) return NO;
+  NSArray *values = CFBridgingRelease(raw);
+  NSString *role = axMultiValue(values, 0);
+  NSString *sub = axMultiValue(values, 1);
+  CGPoint p = CGPointZero; CGSize s = CGSizeZero;
+  BOOL hasP = NO, hasS = NO;
+  id pv = axMultiValue(values, 2), sv = axMultiValue(values, 3);
+  if (pv && CFGetTypeID((__bridge CFTypeRef)pv) == AXValueGetTypeID()) hasP = AXValueGetValue((__bridge AXValueRef)pv, kAXValueCGPointType, &p);
+  if (sv && CFGetTypeID((__bridge CFTypeRef)sv) == AXValueGetTypeID()) hasS = AXValueGetValue((__bridge AXValueRef)sv, kAXValueCGSizeType, &s);
+  if (roleOut) *roleOut = [role isKindOfClass:[NSString class]] ? role : @"";
+  if (subOut) *subOut = [sub isKindOfClass:[NSString class]] ? sub : @"";
+  if (hasBox) *hasBox = hasP && hasS;
+  if (boxOut && hasP && hasS) *boxOut = CGRectMake(p.x, p.y, s.width, s.height);
+  if (title) *title = [axMultiValue(values, 4) isKindOfClass:[NSString class]] ? axMultiValue(values, 4) : @"";
+  if (desc) *desc = [axMultiValue(values, 5) isKindOfClass:[NSString class]] ? axMultiValue(values, 5) : @"";
+  if (help) *help = [axMultiValue(values, 6) isKindOfClass:[NSString class]] ? axMultiValue(values, 6) : @"";
+  if (value) *value = [axMultiValue(values, 7) isKindOfClass:[NSString class]] ? axMultiValue(values, 7) : @"";
+  if (children) *children = [axMultiValue(values, 8) isKindOfClass:[NSArray class]] ? axMultiValue(values, 8) : @[];
+  return YES;
+}
+
+static BOOL windowButton(NSString *role, NSString *sub) {
+  if (![role isEqualToString:@"AXButton"]) return NO;
+  return [sub isEqualToString:@"AXCloseButton"] || [sub isEqualToString:@"AXMinimizeButton"]
+    || [sub isEqualToString:@"AXZoomButton"] || [sub isEqualToString:@"AXFullScreenButton"];
+}
+
+static NSString *labelFrom(NSString *title, NSString *desc, NSString *help, NSString *value, BOOL secure) {
+  if (title.length) return title;
+  if (desc.length) return desc;
+  if (help.length) return help;
+  if (secure) return @"";
+  return value.length ? value : @"";
 }
 
 static void walkAX(AXUIElementRef el, CGRect window, NSTimeInterval deadline, NSMutableArray *out,
                    NSMutableArray *secureBoxes, NSMutableDictionary *refs, NSUInteger *nextId, int depth) {
   if (!el || out.count >= kMaxElements || nowSec() > deadline || depth > 40) return;
   axTimeout(el);
-  if (axBool(el, kAXHiddenAttribute)) return;
-  NSString *role = axString(el, kAXRoleAttribute) ?: @"";
-  BOOL secure = roleSecure(role, el);
+  NSString *role = @"", *sub = @"", *title = @"", *desc = @"", *help = @"", *value = @"";
+  NSArray *children = @[];
   CGRect box = CGRectZero;
-  BOOL hasBox = axFrame(el, &box);
+  BOOL hasBox = NO;
+  if (!axLoad(el, &role, &sub, &box, &hasBox, &title, &desc, &help, &value, &children)) return;
+  BOOL secure = [role isEqualToString:@"AXSecureTextField"] || [sub isEqualToString:@"AXSecureTextField"];
   if (hasBox && !rectVisible(box, CGRectInset(window, -8, -8)) && depth > 0) {
-    // Still walk children: some containers report empty frames.
     if (box.size.width >= 2 && box.size.height >= 2) return;
   }
-  BOOL editable = roleEditable(role) || axBool(el, CFSTR("AXValueWritable"));
-  BOOL pressable = hasPress(el);
-  NSString *label = axLabel(el, secure);
+  BOOL editable = roleEditable(role);
+  if (!editable && ([role containsString:@"Text"] || [role isEqualToString:@"AXComboBox"])) {
+    Boolean settable = false;
+    if (AXUIElementIsAttributeSettable(el, kAXValueAttribute, &settable) == kAXErrorSuccess && settable) editable = YES;
+  }
+  NSString *label = labelFrom(title, desc, help, value, secure);
+  BOOL pressable = NO;
+  if (label.length == 0 && !editable) pressable = hasPress(el);
+  else if ([role isEqualToString:@"AXButton"] || [role isEqualToString:@"AXCheckBox"] || [role isEqualToString:@"AXRadioButton"]
+           || [role isEqualToString:@"AXPopUpButton"] || [role isEqualToString:@"AXMenuButton"] || [role isEqualToString:@"AXLink"]) {
+    pressable = hasPress(el);
+  }
   BOOL useful = pressable || editable || label.length > 0;
   if (useful && hasBox && rectVisible(box, window) && ![role isEqualToString:@"AXWindow"] && ![role isEqualToString:@"AXApplication"]) {
     NSUInteger ident = (*nextId)++;
@@ -324,6 +388,7 @@ static void walkAX(AXUIElementRef el, CGRect window, NSTimeInterval deadline, NS
       @"editable": @(editable),
       @"box": @[ @(box.origin.x), @(box.origin.y), @(box.size.width), @(box.size.height) ],
       @"secure": @(secure),
+      @"windowButton": @(windowButton(role, sub)),
     }];
     refs[@(ident)] = (__bridge id)el;
     if (secure) [secureBoxes addObject:[NSValue valueWithRect:NSRectFromCGRect(box)]];
@@ -331,7 +396,7 @@ static void walkAX(AXUIElementRef el, CGRect window, NSTimeInterval deadline, NS
     [secureBoxes addObject:[NSValue valueWithRect:NSRectFromCGRect(box)]];
   }
   if (out.count >= kMaxElements || nowSec() > deadline) return;
-  for (id child in axChildren(el)) {
+  for (id child in children) {
     walkAX((__bridge AXUIElementRef)child, window, deadline, out, secureBoxes, refs, nextId, depth + 1);
     if (out.count >= kMaxElements || nowSec() > deadline) return;
   }
@@ -397,8 +462,17 @@ static CGImageRef captureWindow(CGWindowID windowId, CGRect frame, NSError **err
     SCContentFilter *filter = [[SCContentFilter alloc] initWithDesktopIndependentWindow:match];
     SCStreamConfiguration *config = [[SCStreamConfiguration alloc] init];
     CGFloat scale = backingScaleForRect(frame);
-    config.width = (size_t)MAX(1, llround(frame.size.width * scale));
-    config.height = (size_t)MAX(1, llround(frame.size.height * scale));
+    CGFloat pixelW = MAX(1, frame.size.width * scale);
+    CGFloat pixelH = MAX(1, frame.size.height * scale);
+    CGFloat longest = MAX(pixelW, pixelH);
+    if (longest > kMaxCaptureSide) {
+      CGFloat shrink = kMaxCaptureSide / longest;
+      pixelW *= shrink;
+      pixelH *= shrink;
+    }
+    config.width = (size_t)MAX(1, llround(pixelW));
+    config.height = (size_t)MAX(1, llround(pixelH));
+    gCaptureScale = frame.size.width > 0 ? ((CGFloat)config.width / frame.size.width) : scale;
     config.showsCursor = NO;
     config.pixelFormat = kCVPixelFormatType_32BGRA;
     if (@available(macOS 14.0, *)) {
@@ -428,16 +502,19 @@ static NSArray *ocrImage(CGImageRef image, CGRect window, CGFloat scale, NSArray
   [handler performRequests:@[ req ] error:&error];
   if (error) return @[];
   size_t iw = CGImageGetWidth(image), ih = CGImageGetHeight(image);
+  CGFloat sx = window.size.width > 0 ? (CGFloat)iw / window.size.width : scale;
+  CGFloat sy = window.size.height > 0 ? (CGFloat)ih / window.size.height : scale;
   NSMutableArray *rows = [NSMutableArray array];
   for (VNRecognizedTextObservation *obs in req.results) {
     VNRecognizedText *top = [[obs topCandidates:1] firstObject];
     NSString *text = top.string;
     if (text.length == 0) continue;
     CGRect bb = obs.boundingBox; // Vision: origin bottom-left, normalized
-    CGFloat x = window.origin.x + bb.origin.x * (iw / scale);
-    CGFloat y = window.origin.y + (1.0 - bb.origin.y - bb.size.height) * (ih / scale);
-    CGFloat w = bb.size.width * (iw / scale);
-    CGFloat h = bb.size.height * (ih / scale);
+    CGFloat x = window.origin.x + bb.origin.x * window.size.width;
+    CGFloat y = window.origin.y + (1.0 - bb.origin.y - bb.size.height) * window.size.height;
+    CGFloat w = bb.size.width * window.size.width;
+    CGFloat h = bb.size.height * window.size.height;
+    (void)sx; (void)sy;
     CGRect box = CGRectMake(x, y, w, h);
     BOOL secret = NO;
     for (NSValue *item in secureBoxes) {
@@ -488,7 +565,10 @@ static NSArray *mergeOCR(NSArray *ax, NSArray *ocr, NSUInteger startId) {
 
 static NSUInteger usefulLabels(NSArray *elements) {
   NSUInteger n = 0;
-  for (NSDictionary *el in elements) if ([el[@"text"] length] > 0) n++;
+  for (NSDictionary *el in elements) {
+    if ([el[@"windowButton"] boolValue]) continue;
+    if ([el[@"text"] length] > 0) n++;
+  }
   return n;
 }
 
@@ -590,10 +670,65 @@ static BOOL waitFrontmost(pid_t pid, NSTimeInterval timeout) {
 }
 
 static BOOL activatePid(pid_t pid) {
+  if (NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier == pid) return YES;
   NSRunningApplication *app = [NSRunningApplication runningApplicationWithProcessIdentifier:pid];
   if (!app) return NO;
   [app activateWithOptions:NSApplicationActivateIgnoringOtherApps];
+  AXUIElementRef appEl = AXUIElementCreateApplication(pid);
+  if (appEl) {
+    axTimeout(appEl);
+    AXUIElementSetAttributeValue(appEl, kAXFrontmostAttribute, kCFBooleanTrue);
+    CFRelease(appEl);
+  }
+  AXUIElementRef win = copyAXWindow(pid, gViewFrame);
+  if (win) {
+    axTimeout(win);
+    AXUIElementPerformAction(win, kAXRaiseAction);
+    CFRelease(win);
+  }
   return waitFrontmost(pid, 0.8);
+}
+
+static BOOL pointInViewWindow(CGPoint p) {
+  CFArrayRef list = CGWindowListCopyWindowInfo(kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements, kCGNullWindowID);
+  NSArray *windows = CFBridgingRelease(list);
+  for (NSDictionary *info in windows) {
+    if ([info[(id)kCGWindowLayer] intValue] != 0) continue;
+    pid_t pid = [info[(id)kCGWindowOwnerPID] intValue];
+    if (pid != gViewPid) continue;
+    CGRect bounds = CGRectZero;
+    CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)info[(id)kCGWindowBounds], &bounds);
+    if (!CGRectContainsPoint(bounds, p)) continue;
+    return [info[(id)kCGWindowNumber] unsignedIntValue] == gViewWindow;
+  }
+  return NO;
+}
+
+static BOOL hitTestOurs(CGPoint p) {
+  AXUIElementRef sys = AXUIElementCreateSystemWide();
+  if (!sys) return NO;
+  axTimeout(sys);
+  AXUIElementRef hit = NULL;
+  AXError err = AXUIElementCopyElementAtPosition(sys, (float)p.x, (float)p.y, &hit);
+  CFRelease(sys);
+  if (err != kAXErrorSuccess || !hit) return NO;
+  pid_t pid = 0;
+  AXUIElementGetPid(hit, &pid);
+  CFRelease(hit);
+  if (pid != gViewPid) return NO;
+  return pointInViewWindow(p);
+}
+
+static CGRect clipToWindow(CGRect box) {
+  return CGRectIntersection(box, gViewFrame);
+}
+
+static BOOL liveAXFrame(NSDictionary *el, CGRect *out) {
+  id ref = gAXRefs[el[@"id"]];
+  if (!ref) return NO;
+  AXUIElementRef ax = (__bridge AXUIElementRef)ref;
+  axTimeout(ax);
+  return axFrame(ax, out);
 }
 
 static CGPoint boxCenter(NSArray *box) {
@@ -621,20 +756,44 @@ static void clickAt(CGPoint p, BOOL right, BOOL dbl) {
   }
 }
 
-static void typeUnicode(NSString *text) {
+static BOOL hasControlChars(NSString *text) {
+  for (NSUInteger i = 0; i < text.length; i++) {
+    unichar c = [text characterAtIndex:i];
+    if (c < 0x20 || c == 0x7f) return YES;
+  }
+  return NO;
+}
+
+static BOOL typeUnicode(NSString *text, NSNumber *reqId) {
   NSUInteger len = text.length;
-  if (len == 0) return;
-  UniChar *buf = malloc(len * sizeof(UniChar));
-  [text getCharacters:buf range:NSMakeRange(0, len)];
-  CGEventRef down = CGEventCreateKeyboardEvent(NULL, 0, true);
-  CGEventRef up = CGEventCreateKeyboardEvent(NULL, 0, false);
-  CGEventKeyboardSetUnicodeString(down, len, buf);
-  CGEventKeyboardSetUnicodeString(up, len, buf);
-  CGEventPost(kCGHIDEventTap, down);
-  CGEventPost(kCGHIDEventTap, up);
-  CFRelease(down);
-  CFRelease(up);
-  free(buf);
+  NSUInteger i = 0;
+  while (i < len) {
+    if (isCancelled(reqId)) return NO;
+    NSUInteger end = i;
+    while (end < len) {
+      NSRange seq = [text rangeOfComposedCharacterSequenceAtIndex:end];
+      if (seq.location + seq.length - i > kUnicodeChunk && end > i) break;
+      end = seq.location + seq.length;
+      if (end - i >= kUnicodeChunk) break;
+    }
+    if (end <= i) end = MIN(len, i + 1);
+    NSUInteger chunk = end - i;
+    UniChar buf[32];
+    if (chunk > 32) chunk = 32;
+    [text getCharacters:buf range:NSMakeRange(i, chunk)];
+    CGEventRef down = CGEventCreateKeyboardEvent(NULL, 0, true);
+    CGEventRef up = CGEventCreateKeyboardEvent(NULL, 0, false);
+    CGEventSetFlags(down, 0);
+    CGEventSetFlags(up, 0);
+    CGEventKeyboardSetUnicodeString(down, chunk, buf);
+    CGEventKeyboardSetUnicodeString(up, chunk, buf);
+    CGEventPost(kCGHIDEventTap, down);
+    CGEventPost(kCGHIDEventTap, up);
+    CFRelease(down);
+    CFRelease(up);
+    i += chunk;
+  }
+  return YES;
 }
 
 static void postKey(CGKeyCode code, CGEventFlags flags) {
@@ -660,6 +819,9 @@ static CGKeyCode keyCodeFor(NSString *name, BOOL *ok) {
       @"l": @37, @"j": @38, @"'": @39, @"k": @40, @";": @41, @"\\": @42, @",": @43, @"/": @44, @"n": @45,
       @"m": @46, @".": @47, @"tab": @48, @"space": @49, @"delete": @51, @"backspace": @51, @"escape": @53, @"esc": @53,
       @"left": @123, @"right": @124, @"down": @125, @"up": @126,
+      @"home": @115, @"end": @119, @"pageup": @116, @"pagedown": @121, @"forwarddelete": @117,
+      @"f1": @122, @"f2": @120, @"f3": @99, @"f4": @118, @"f5": @96, @"f6": @97, @"f7": @98, @"f8": @100,
+      @"f9": @101, @"f10": @109, @"f11": @103, @"f12": @111, @"plus": @24, @"minus": @27, @"+": @24,
     };
   });
   NSNumber *code = map[name.lowercaseString];
@@ -706,15 +868,17 @@ static NSString *ocrCrop(CGRect box) {
   NSError *error = nil;
   CGImageRef image = captureWindow(gViewWindow, gViewFrame, &error);
   if (!image) return nil;
-  CGFloat scale = backingScaleForRect(gViewFrame);
-  CGFloat x = (box.origin.x - gViewFrame.origin.x) * scale;
-  CGFloat y = (box.origin.y - gViewFrame.origin.y) * scale;
-  CGFloat w = box.size.width * scale, h = box.size.height * scale;
+  CGFloat scaleX = gViewFrame.size.width > 0 ? (CGFloat)CGImageGetWidth(image) / gViewFrame.size.width : gCaptureScale;
+  CGFloat scaleY = gViewFrame.size.height > 0 ? (CGFloat)CGImageGetHeight(image) / gViewFrame.size.height : gCaptureScale;
+  CGRect padded = CGRectInset(box, -6, -6);
+  CGFloat x = (padded.origin.x - gViewFrame.origin.x) * scaleX;
+  CGFloat y = (padded.origin.y - gViewFrame.origin.y) * scaleY;
+  CGFloat w = padded.size.width * scaleX, h = padded.size.height * scaleY;
   CGRect crop = CGRectIntersection(CGRectMake(x, y, w, h), CGRectMake(0, 0, CGImageGetWidth(image), CGImageGetHeight(image)));
   NSString *text = nil;
   if (!CGRectIsEmpty(crop) && crop.size.width >= 2 && crop.size.height >= 2) {
     CGImageRef piece = CGImageCreateWithImageInRect(image, crop);
-    NSArray *rows = ocrImage(piece, CGRectMake(0, 0, crop.size.width / scale, crop.size.height / scale), scale, @[]);
+    NSArray *rows = ocrImage(piece, CGRectMake(0, 0, crop.size.width / scaleX, crop.size.height / scaleY), scaleX, @[]);
     CGImageRelease(piece);
     NSMutableArray *parts = [NSMutableArray array];
     for (NSDictionary *row in rows) [parts addObject:row[@"text"]];
@@ -736,13 +900,21 @@ static BOOL labelStillSame(NSDictionary *el) {
     BOOL secure = roleSecure(role, ax);
     NSString *now = axLabel(ax, secure);
     if (secure) now = @"";
+    if (want.length == 0) {
+      CGRect live;
+      NSArray *stored = el[@"box"];
+      CGRect old = CGRectMake([stored[0] doubleValue], [stored[1] doubleValue], [stored[2] doubleValue], [stored[3] doubleValue]);
+      if (!liveAXFrame(el, &live) || !framesEqual(live, old)) return NO;
+    }
     return [foldText(now) isEqualToString:foldText(want)] || (want.length == 0 && now.length == 0);
   }
   NSArray *box = el[@"box"];
   CGRect rect = CGRectMake([box[0] doubleValue], [box[1] doubleValue], [box[2] doubleValue], [box[3] doubleValue]);
   NSString *now = ocrCrop(rect);
-  if (!now) return NO;
-  return [foldText(now) containsString:foldText(want)] || [foldText(want) containsString:foldText(now)];
+  if (!now || foldText(now).length == 0) return NO;
+  NSString *got = foldText(now), *need = foldText(want);
+  if ([got containsString:need]) return YES;
+  return [need containsString:got] && got.length * 10 >= need.length * 6;
 }
 
 static BOOL prepareAction(NSDictionary *params, NSNumber *reqId, NSDictionary **elOut, BOOL needElement, NSInteger elementId, NSString **code, NSString **message) {
@@ -770,6 +942,7 @@ static BOOL prepareAction(NSDictionary *params, NSNumber *reqId, NSDictionary **
 static NSDictionary *stripSecure(NSDictionary *el) {
   NSMutableDictionary *copy = [el mutableCopy];
   [copy removeObjectForKey:@"secure"];
+  [copy removeObjectForKey:@"windowButton"];
   return copy;
 }
 
@@ -849,7 +1022,7 @@ static void handleObserve(id reqId) {
     NSError *error = nil;
     CGImageRef image = captureWindow(windowId, frame, &error);
     if (image) {
-      CGFloat scale = backingScaleForRect(frame);
+      CGFloat scale = frame.size.width > 0 ? (CGFloat)CGImageGetWidth(image) / frame.size.width : gCaptureScale;
       NSArray *ocr = ocrImage(image, frame, scale, secureBoxes);
       CGImageRelease(image);
       NSArray *merged = mergeOCR(elements, ocr, nextId);
@@ -881,6 +1054,22 @@ static void handleObserve(id reqId) {
   replyResult(reqId, gView);
 }
 
+static BOOL mousePointFor(NSDictionary *el, CGPoint *out, NSString **code, NSString **message) {
+  CGRect box = CGRectMake([el[@"box"][0] doubleValue], [el[@"box"][1] doubleValue], [el[@"box"][2] doubleValue], [el[@"box"][3] doubleValue]);
+  if ([el[@"source"] isEqualToString:@"ax"]) {
+    CGRect live;
+    if (!liveAXFrame(el, &live)) { *code = @"STALE_VIEW"; *message = @"element gone"; return NO; }
+    if ([el[@"text"] length] == 0 && !framesEqual(live, box)) { *code = @"STALE_VIEW"; *message = @"element moved"; return NO; }
+    box = live;
+  }
+  CGRect clipped = clipToWindow(box);
+  if (CGRectIsEmpty(clipped) || clipped.size.width < 1 || clipped.size.height < 1) {
+    *code = @"STALE_VIEW"; *message = @"element outside window"; return NO;
+  }
+  *out = CGPointMake(CGRectGetMidX(clipped), CGRectGetMidY(clipped));
+  return YES;
+}
+
 static void handleClick(id reqId, NSDictionary *params) {
   NSNumber *nid = [reqId isKindOfClass:[NSNumber class]] ? reqId : nil;
   NSInteger elementId = [params[@"elementId"] integerValue];
@@ -889,19 +1078,25 @@ static void handleClick(id reqId, NSDictionary *params) {
   if (!prepareAction(params, nid, &el, YES, elementId, &code, &message)) { replyError(reqId, code, message); return; }
   BOOL right = [params[@"right"] boolValue];
   BOOL dbl = [params[@"double"] boolValue];
-  BOOL posted = NO;
   if (!right && !dbl && [el[@"source"] isEqualToString:@"ax"]) {
     id ref = gAXRefs[el[@"id"]];
     if (ref && hasPress((__bridge AXUIElementRef)ref)) {
       if (isCancelled(nid)) { replyError(reqId, @"NOT_ACTED", @"cancelled"); return; }
+      AXUIElementSetMessagingTimeout((__bridge AXUIElementRef)ref, kAXPressTimeout);
       AXError err = AXUIElementPerformAction((__bridge AXUIElementRef)ref, kAXPressAction);
+      AXUIElementSetMessagingTimeout((__bridge AXUIElementRef)ref, kAXMessageTimeout);
       if (err == kAXErrorSuccess) { replyResult(reqId, @{ @"ok": @YES }); return; }
+      if (err == kAXErrorInvalidUIElement) { replyError(reqId, @"STALE_VIEW", @"element is gone"); return; }
+      if (err != kAXErrorActionUnsupported && err != kAXErrorNotImplemented) {
+        replyError(reqId, @"ACTION_UNKNOWN", @"AXPress did not confirm"); return;
+      }
     }
   }
   if (isCancelled(nid)) { replyError(reqId, @"NOT_ACTED", @"cancelled"); return; }
-  clickAt(boxCenter(el[@"box"]), right, dbl);
-  posted = YES;
-  (void)posted;
+  CGPoint p;
+  if (!mousePointFor(el, &p, &code, &message)) { replyError(reqId, code, message); return; }
+  if (!hitTestOurs(p)) { replyError(reqId, @"STALE_VIEW", @"target is covered"); return; }
+  clickAt(p, right, dbl);
   replyResult(reqId, @{ @"ok": @YES });
 }
 
@@ -915,41 +1110,85 @@ static AXUIElementRef copyFocused(pid_t pid) {
   return (AXUIElementRef)CFRetain((__bridge AXUIElementRef)focused);
 }
 
+static BOOL focusMatches(NSDictionary *el) {
+  AXUIElementRef focused = copyFocused(gViewPid);
+  if (!focused) return YES;
+  BOOL ok = NO;
+  id ref = el ? gAXRefs[el[@"id"]] : nil;
+  if (ref && CFEqual(focused, (__bridge AXUIElementRef)ref)) ok = YES;
+  else if (el) {
+    CGRect box;
+    if (axFrame(focused, &box)) {
+      CGRect target = CGRectMake([el[@"box"][0] doubleValue], [el[@"box"][1] doubleValue], [el[@"box"][2] doubleValue], [el[@"box"][3] doubleValue]);
+      CGPoint mid = CGPointMake(CGRectGetMidX(box), CGRectGetMidY(box));
+      if (CGRectContainsPoint(target, mid) || CGRectIntersectsRect(box, target)) ok = YES;
+    }
+  } else ok = YES;
+  NSString *role = axString(focused, kAXRoleAttribute) ?: @"";
+  BOOL secure = roleSecure(role, focused);
+  CFRelease(focused);
+  return ok && !secure;
+}
+
 static void handleType(id reqId, NSDictionary *params) {
   NSNumber *nid = [reqId isKindOfClass:[NSNumber class]] ? reqId : nil;
+  NSString *text = params[@"text"];
+  if (![text isKindOfClass:[NSString class]]) { replyError(reqId, @"NOT_ACTED", @"text missing"); return; }
+  if (hasControlChars(text)) { replyError(reqId, @"NOT_ACTED", @"控制字符不能直接输入 / control characters are refused"); return; }
+  if (isCancelled(nid)) { replyError(reqId, @"NOT_ACTED", @"cancelled"); return; }
+  if (IsSecureEventInputEnabled()) { replyError(reqId, @"NOT_ACTED", @"安全输入已开启 / secure event input is enabled"); return; }
   BOOL hasElement = params[@"elementId"] != nil && params[@"elementId"] != [NSNull null];
   NSInteger elementId = hasElement ? [params[@"elementId"] integerValue] : 0;
   NSDictionary *el = nil;
   NSString *code = nil, *message = nil;
   if (!prepareAction(params, nid, &el, hasElement, elementId, &code, &message)) { replyError(reqId, code, message); return; }
   if (hasElement && [gSecureIds containsObject:el[@"id"]]) { replyError(reqId, @"NOT_ACTED", @"拒绝向密码框输入 / refusing to type into a secure field"); return; }
+  if (hasElement && [el[@"source"] isEqualToString:@"ax"]) {
+    id ref = gAXRefs[el[@"id"]];
+    if (ref && roleSecure(axString((__bridge AXUIElementRef)ref, kAXRoleAttribute) ?: @"", (__bridge AXUIElementRef)ref)) {
+      replyError(reqId, @"NOT_ACTED", @"拒绝向密码框输入 / refusing to type into a secure field"); return;
+    }
+  }
+  BOOL mutated = NO;
   if (hasElement) {
     if ([el[@"source"] isEqualToString:@"ax"]) {
       id ref = gAXRefs[el[@"id"]];
       if (ref) {
-        NSString *role = axString((__bridge AXUIElementRef)ref, kAXRoleAttribute) ?: @"";
-        if (roleSecure(role, (__bridge AXUIElementRef)ref)) {
-          replyError(reqId, @"NOT_ACTED", @"拒绝向密码框输入 / refusing to type into a secure field"); return;
-        }
         AXUIElementSetAttributeValue((__bridge AXUIElementRef)ref, kAXFocusedAttribute, kCFBooleanTrue);
+        mutated = YES;
       }
     }
-    clickAt(boxCenter(el[@"box"]), NO, NO);
+    CGPoint p;
+    if (!mousePointFor(el, &p, &code, &message)) { replyError(reqId, mutated ? @"ACTION_UNKNOWN" : code, message); return; }
+    if (!hitTestOurs(p)) { replyError(reqId, mutated ? @"ACTION_UNKNOWN" : @"STALE_VIEW", @"target is covered"); return; }
+    clickAt(p, NO, NO);
+    mutated = YES;
+    NSTimeInterval end = nowSec() + 0.4;
+    BOOL matched = NO;
+    while (nowSec() < end) {
+      if (focusMatches(el)) { matched = YES; break; }
+      usleep(15000);
+    }
+    if (!matched) {
+      AXUIElementRef still = copyFocused(gViewPid);
+      if (still) {
+        CFRelease(still);
+        replyError(reqId, @"ACTION_UNKNOWN", @"焦点未落到目标 / focus did not land on the target"); return;
+      }
+    }
   }
   AXUIElementRef focused = copyFocused(gViewPid);
   if (focused) {
     NSString *role = axString(focused, kAXRoleAttribute) ?: @"";
     BOOL secure = roleSecure(role, focused);
     CFRelease(focused);
-    if (secure) { replyError(reqId, @"NOT_ACTED", @"拒绝向密码框输入 / refusing to type into a secure field"); return; }
+    if (secure) { replyError(reqId, mutated ? @"ACTION_UNKNOWN" : @"NOT_ACTED", @"拒绝向密码框输入 / refusing to type into a secure field"); return; }
   }
-  NSString *text = params[@"text"];
-  if (![text isKindOfClass:[NSString class]]) { replyError(reqId, @"NOT_ACTED", @"text missing"); return; }
-  if (isCancelled(nid)) { replyError(reqId, @"NOT_ACTED", @"cancelled"); return; }
+  if (isCancelled(nid)) { replyError(reqId, mutated ? @"ACTION_UNKNOWN" : @"NOT_ACTED", @"cancelled"); return; }
   if (NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier != gViewPid) {
-    replyError(reqId, @"NOT_ACTED", @"焦点不在目标应用 / focus is not in the target app"); return;
+    replyError(reqId, mutated ? @"ACTION_UNKNOWN" : @"NOT_ACTED", @"焦点不在目标应用 / focus is not in the target app"); return;
   }
-  typeUnicode(text);
+  if (!typeUnicode(text, nid)) { replyError(reqId, @"ACTION_UNKNOWN", @"cancelled while typing"); return; }
   if (NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier != gViewPid) {
     replyError(reqId, @"ACTION_UNKNOWN", @"输入后焦点离开目标应用 / focus left the target app after typing"); return;
   }
@@ -982,6 +1221,7 @@ static void handleScroll(id reqId, NSDictionary *params) {
   if (lines == 0) { replyError(reqId, @"NOT_ACTED", @"lines must be non-zero"); return; }
   if (isCancelled(nid)) { replyError(reqId, @"NOT_ACTED", @"cancelled"); return; }
   CGPoint p = CGPointMake(CGRectGetMidX(gViewFrame), CGRectGetMidY(gViewFrame));
+  if (!hitTestOurs(p)) { replyError(reqId, @"STALE_VIEW", @"target is covered"); return; }
   CGEventRef move = CGEventCreateMouseEvent(NULL, kCGEventMouseMoved, p, kCGMouseButtonLeft);
   if (move) { CGEventPost(kCGHIDEventTap, move); CFRelease(move); }
   CGEventRef scroll = CGEventCreateScrollWheelEvent(NULL, kCGScrollEventUnitLine, 1, -lines);
