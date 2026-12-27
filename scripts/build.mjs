@@ -1,14 +1,17 @@
-/** Build lib/: the host module, the browser bundle for the DSH module loader, and the VAD assets it loads. */
+/** Build lib/: the host module, the browser bundle for the DSH module loader, the VAD assets it loads, and the native helper. */
+import { execFile } from 'node:child_process'
 import { copyFile, mkdir, readFile, rm } from 'node:fs/promises'
 import { createRequire } from 'node:module'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { promisify } from 'node:util'
 import { build } from 'esbuild'
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..')
 const lib = join(root, 'lib')
 const { name } = JSON.parse(await readFile(join(root, 'package.json'), 'utf8'))
 const require = createRequire(import.meta.url)
+const run = promisify(execFile)
 
 await rm(lib, { recursive: true, force: true })
 await mkdir(join(lib, 'assets'), { recursive: true })
@@ -35,4 +38,25 @@ const ort = dirname(require.resolve('onnxruntime-web/wasm'))
 for (const [from, file] of [[vad, 'silero_vad_v5.onnx'], [vad, 'vad.worklet.bundle.min.js'],
   [ort, 'ort-wasm-simd-threaded.mjs'], [ort, 'ort-wasm-simd-threaded.wasm']]) {
   await copyFile(join(from, file), join(lib, 'assets', file))
+}
+
+if (process.platform === 'darwin') {
+  try {
+    await run('clang', ['--version'])
+    const helper = join(lib, 'voice-helper')
+    await run('clang', [
+      '-O2', '-fobjc-arc', '-mmacosx-version-min=13.0', '-arch', 'arm64', '-arch', 'x86_64',
+      join(root, 'native', 'voice-helper.m'), '-o', helper,
+      '-framework', 'AppKit', '-framework', 'ApplicationServices', '-framework', 'ScreenCaptureKit',
+      '-framework', 'Vision', '-framework', 'CoreImage', '-framework', 'CoreMedia', '-framework', 'CoreVideo',
+    ])
+    await run('codesign', ['--force', '--sign', '-', helper])
+  } catch (error) {
+    const missing = error && typeof error === 'object' && 'code' in error && error.code === 'ENOENT'
+    if (missing) console.log('native helper: clang not found, skipping lib/voice-helper')
+    else {
+      console.error('native helper: compile failed, continuing without lib/voice-helper')
+      if (error && typeof error === 'object' && 'stderr' in error) console.error(String(error.stderr))
+    }
+  }
 }

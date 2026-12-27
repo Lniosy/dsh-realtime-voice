@@ -101,6 +101,10 @@ async function check(work) {
   if (files.has('package.json')) {
     checkManifest(JSON.parse(await readFile(join(work, 'out', 'package', 'package.json'), 'utf8')), files, problems)
   }
+  if (files.has('lib/voice-helper')) {
+    const helper = await stat(join(work, 'out', 'package', 'lib', 'voice-helper'))
+    if (helper.size < 1024) problems.push('lib/voice-helper: file is too small to be a native binary')
+  }
   return { problems, count: files.size, size }
 }
 
