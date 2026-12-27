@@ -26,6 +26,7 @@ export interface Config {
     headless: boolean
   }
   ego: { command: string; timeoutMs: number }
+  desktop: { reasoningEffort: string }
   registerTools: boolean
 }
 
@@ -79,6 +80,10 @@ export const Config: Schema<Config> = Schema.object({
   ego: Schema.object({
     command: Schema.string().default('').description('Path of ego-browser. Empty searches PATH and ~/.local/bin.'),
     timeoutMs: Schema.natural().min(1000).default(30_000),
+  }),
+  desktop: Schema.object({
+    reasoningEffort: Schema.string().default('low')
+      .description('Reasoning effort of the desktop turn. Empty leaves the session selection alone. Default low, not off: this turn checks message recipients.'),
   }),
   registerTools: Schema.boolean().default(true).description('Offer realtime_voice_status and realtime_voice_run to Agents.'),
 }) as unknown as Schema<Config>

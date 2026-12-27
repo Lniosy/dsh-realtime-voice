@@ -32,16 +32,18 @@ export function createDecide(ctx: Context, config: Config['model']): (request: D
     let pending = efforts.get(key)
     if (!pending) {
       pending = (async () => {
-        let declared: string[] | undefined
         try {
-          const info = await llm.resolveModelInfo(provider, model, signal)
-          declared = info.reasoning?.efforts.map(effort => String(effort.id))
-        } catch { declared = undefined }
-        return pickReasoningEffort(declared, config.reasoningEffort)
+          const info = await llm.resolveModelInfo(provider, model)
+          return pickReasoningEffort(info.reasoning?.efforts.map(effort => String(effort.id)), config.reasoningEffort)
+        } catch (error) {
+          efforts.delete(key)
+          throw error
+        }
       })()
       efforts.set(key, pending)
     }
-    const effort = await pending
+    let effort: string | undefined
+    try { effort = await pending } catch { effort = undefined }
 
     const timeout = AbortSignal.timeout(config.timeoutMs)
     const run = async (reasoningEffort: string | undefined): Promise<Decision> => {

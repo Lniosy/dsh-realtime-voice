@@ -188,6 +188,7 @@ DSH 使用某个应用前的授权请求也显示在语音面板中。授予会�
 | `chromium.headless` | `false` | 无窗口运行 |
 | `ego.command` | `""` | `ego-browser` 路径；留空搜索 `PATH` 和 `~/.local/bin` |
 | `ego.timeoutMs` | `30000` | 单次 ego 调用 |
+| `desktop.reasoningEffort` | `low` | 桌面回合的推理档。留空则不改会话当前选择。默认 `low` 而不是 `off`，因为这一回合要核对消息收件人 |
 | `registerTools` | `true` | 是否向 Agent 提供两个工具 |
 
 覆盖配置时，写入 `$DSH_HOME/profiles/<name>/cordis.patch.yml`：
@@ -214,7 +215,7 @@ patch 会替换该条目的整个 `config`，不会与之前的覆盖合并。�
 | 提示选择默认模型 | 在 DSH 中选默认模型，或设置 `model.provider` 和 `model.model` |
 | 找不到浏览器 | 安装 Chrome 或 Edge，或设置 `chromium.executablePath` |
 | 检测不到 ego | 设置 `ego.command` |
-| 每一步都要等很多秒 | 主要是模型延迟。浏览器：把 `model.provider` 和 `model.model` 设为支持工具调用的快模型，并调低 `model.reasoningEffort`。桌面应用：取决于会话所用模型，与 `model.*` 无关 |
+| 每一步都要等很多秒 | 主要是模型延迟。浏览器：把 `model.provider` 和 `model.model` 设为支持工具调用的快模型，并调低 `model.reasoningEffort`。桌面应用：默认把该回合降到 `desktop.reasoningEffort`（`low`）；留空则仍用会话当前档 |
 | 桌面控制不可用 | 需 macOS 或 Windows；有打开且空闲、启用了 Computer Use 的会话 |
 | 没人说话时操作一直等待 | 背景噪声被当作说话；调高 `vad.speechThreshold` |
 | 一句话被切成两段 | 调大停顿滑块 |

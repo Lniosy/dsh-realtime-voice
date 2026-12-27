@@ -7,7 +7,7 @@
  * saved grants and native cleanup with DSH.
  */
 import type { Context } from '@deepseek-ai/cordis'
-import type { Agent } from '@deepseek-ai/dsh-agent'
+import type { Agent, ModelSelection } from '@deepseek-ai/dsh-agent'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import type {} from '@deepseek-ai/dsh-session'
 import type {} from '@deepseek-ai/dsh-tools'
@@ -77,7 +77,8 @@ export class DesktopBackend implements DesktopRunner {
   private active: ActiveTurn | undefined
 
   constructor(private readonly ctx: Context, private readonly sessionId: () => string | null,
-    private readonly askInPanel: AskInPanel, private readonly platform: NodeJS.Platform = process.platform) {
+    private readonly askInPanel: AskInPanel, private readonly platform: NodeJS.Platform = process.platform,
+    private readonly reasoningEffort = 'low') {
     ctx.on('agent/inbox/claimed', ({ agent, message, turn }) => {
       if (this.active?.agent === agent && this.active.messageId === message.id) this.active.turn = turn
     })
@@ -217,7 +218,10 @@ export class DesktopBackend implements DesktopRunner {
       if (active.turn === undefined) resolve({ kind: 'stopped' })
     }
     signal.addEventListener('abort', onAbort, { once: true })
+    let restore: (() => void) | undefined
     try {
+      restore = await this.lowerEffort(agent)
+      signal.throwIfAborted()
       agent.followup(message)
       const end = await promise
       signal.throwIfAborted()
@@ -226,9 +230,36 @@ export class DesktopBackend implements DesktopRunner {
       if (end.kind === 'failed') throw new VoiceError('DESKTOP_FAILED', `会话执行失败 / the session failed: ${errorText(end.message)}`, true)
       return redact(clip(active.text, 2000)) || '完成 / done'
     } finally {
+      restore?.()
       signal.removeEventListener('abort', onAbort)
       if (this.active === active) this.active = undefined
     }
+  }
+
+  /** Lower this turn's effort when the session model lists it. Failures leave the session alone. */
+  private async lowerEffort(agent: Agent): Promise<(() => void) | undefined> {
+    if (this.reasoningEffort === '') return undefined
+    const model = (agent as Agent & { model?: { current?: () => Readonly<ModelSelection> | undefined; select?: (selection: Readonly<ModelSelection>) => void } }).model
+    if (!model || typeof model.current !== 'function' || typeof model.select !== 'function') return undefined
+    try {
+      const previous = model.current()
+      if (!previous) return undefined
+      const llm = this.ctx.get('llm') as { resolveModelInfo?(provider: string, id: string): Promise<{ reasoning?: { efforts: readonly { id: unknown }[] } }> } | undefined
+      if (!llm?.resolveModelInfo) return undefined
+      const info = await llm.resolveModelInfo(previous.provider, previous.model)
+      const declared = info.reasoning?.efforts.map(effort => String(effort.id))
+      if (!declared?.includes(this.reasoningEffort) || previous.reasoningEffort === this.reasoningEffort) return undefined
+      const next: ModelSelection = { provider: previous.provider, model: previous.model, reasoningEffort: this.reasoningEffort as ModelSelection['reasoningEffort'] }
+      model.select(next)
+      return () => {
+        try {
+          const current = model.current?.()
+          if (current && current.provider === next.provider && current.model === next.model && current.reasoningEffort === next.reasoningEffort) {
+            model.select?.(previous)
+          }
+        } catch { /* A restore failure must not hide the turn result. */ }
+      }
+    } catch { return undefined }
   }
 }
 

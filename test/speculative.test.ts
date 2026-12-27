@@ -67,6 +67,19 @@ test('commit applies speculative text and a missing speculation asks for the ful
   assert.equal(await controller.commitSpeculative('missing'), true)
 })
 
+test('commit replies before recognition finishes', async (t) => {
+  let release: (() => void) | undefined
+  const { controller } = setup(t, async (request) => request.prompt.includes('Steps so far') ? call('done', { message: 'ok' }) : call('back'),
+    async () => { await new Promise<void>(resolve => { release = resolve }); return '后退' })
+  controller.speculate('s1', wav('后退'))
+  const started = Date.now()
+  assert.equal(controller.commitSpeculative('s1'), false)
+  assert.ok(Date.now() - started < 50)
+  assert.doesNotMatch(texts(controller.state()), /utterance:后退/)
+  release?.()
+  await until(() => /utterance:后退/.test(texts(controller.state())))
+})
+
 test('stop works during speculation and discards the result', async (t) => {
   const { controller } = setup(t, async () => call('back'), async (_bytes, signal) => {
     await sleep(200, signal)
@@ -75,9 +88,25 @@ test('stop works during speculation and discards the result', async (t) => {
   controller.speechStart()
   controller.speculate('s1', wav('后退', 200))
   controller.stop()
-  await controller.commitSpeculative('s1')
+  assert.equal(controller.commitSpeculative('s1'), false)
   await sleep(40, AbortSignal.timeout(1000))
   assert.doesNotMatch(texts(controller.state()), /utterance:后退/)
+})
+
+test('a stop recognised while the next sentence is spoken does not discard that sentence', async (t) => {
+  const { controller } = setup(t, async (request) => request.prompt.includes('Steps so far') ? call('done', { message: 'ok' }) : call('back'),
+    async (bytes, signal) => {
+      const { text, delay } = JSON.parse(Buffer.from(bytes).toString()) as { text: string; delay: number }
+      await sleep(delay, signal)
+      return text
+    })
+  controller.command('go')
+  await until(() => controller.state().phase !== 'idle' || /utterance:go/.test(texts(controller.state())))
+  controller.speculate('halt', wav('停', 40))
+  controller.speechStart()
+  await until(() => /utterance:停/.test(texts(controller.state())))
+  await controller.submitAudio(wav('后退'))
+  await until(() => /utterance:后退/.test(texts(controller.state())))
 })
 
 test('speculative text may stop before commit, and nothing else runs early', async (t) => {
@@ -94,7 +123,7 @@ test('speculative text may stop before commit, and nothing else runs early', asy
   assert.doesNotMatch(texts(controller.state()), /utterance:后退/)
 })
 
-test('a failed speculation falls back to the full upload', async (t) => {
+test('a failed speculation is retried once on the host with the kept WAV', async (t) => {
   let calls = 0
   const { controller } = setup(t, async (request) => request.prompt.includes('Current instruction') && !request.prompt.includes('1. ') ? call('back') : call('done', { message: 'ok' }),
     async (bytes) => {
@@ -102,8 +131,8 @@ test('a failed speculation falls back to the full upload', async (t) => {
       return (JSON.parse(Buffer.from(bytes).toString()) as { text: string }).text
     })
   controller.speculate('s1', wav('后退'))
-  assert.equal(await controller.commitSpeculative('s1'), true)
-  await controller.submitAudio(wav('后退'))
+  assert.equal(controller.commitSpeculative('s1'), false)
   await until(() => controller.state().phase === 'idle')
+  assert.equal(calls, 2)
   assert.match(texts(controller.state()), /utterance:后退/)
 })

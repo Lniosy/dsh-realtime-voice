@@ -67,3 +67,28 @@ test('a listing failure omits effort instead of sending the session default', as
   await decide(request, live)
   assert.equal(seen[0]?.reasoningEffort, undefined)
 })
+
+test('a listing failure is not cached, so the next call can still pick a low effort', async () => {
+  const seen: Record<string, unknown>[] = []
+  let lists = 0
+  const llm = {
+    resolveModelInfo: async (_provider: string, _model: string, signal?: AbortSignal) => {
+      lists++
+      if (signal) throw new Error('instruction signal must not be passed')
+      if (lists === 1) throw new Error('catalog down')
+      return { provider: 'p', id: 'm', name: 'm', reasoning: { efforts: [{ id: 'off', name: 'off' }, { id: 'high', name: 'high' }] } }
+    },
+    stream: async function* (call: Record<string, unknown>) {
+      seen.push(call)
+      yield { type: 'block-end', block: { type: 'tool-call', name: 'done', arguments: '{"message":"ok"}' } }
+      yield { type: 'finish', reason: { kind: 'stop' } }
+    },
+  }
+  const ctx = { get: (name: string) => name === 'llm' ? llm : name === 'agentDefaultModel' ? { currentSelection: () => ({ provider: 'p', model: 'm', reasoningEffort: 'high' }) } : undefined } as unknown as Context
+  const decide = createDecide(ctx, { provider: '', model: '', reasoningEffort: '', timeoutMs: 5000, maxTokens: 128 })
+  await decide(request, live)
+  await decide(request, live)
+  assert.equal(lists, 2)
+  assert.equal(seen[0]?.reasoningEffort, undefined)
+  assert.equal(seen[1]?.reasoningEffort, 'off')
+})

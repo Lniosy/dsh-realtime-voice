@@ -347,6 +347,25 @@ test('complete thinking blocks are stripped, unclosed tags are kept', () => {
   assert.equal(stripThinking('  已打开  '), '已打开')
 })
 
+test('totalMs includes the pause after speech ended', async (t) => {
+  const { controller } = setup(t, once(() => call('done', { message: 'ok' })))
+  await controller.submitAudio(wav('打开 A 站'), 400)
+  await until(() => controller.state().phase === 'idle')
+  const timing = controller.state().timings.at(-1)
+  assert.equal(timing?.pauseMs, 400)
+  assert.ok((timing?.totalMs ?? 0) >= 400)
+})
+
+test('a finishing run does not consume the next instruction clock', async (t) => {
+  const { controller } = setup(t, async (_request, signal) => { await sleep(80, signal); return call('done', { message: 'ok' }) })
+  const first = controller.submitAudio(wav('第一句', 20), 400)
+  await until(() => /utterance:第一句/.test(texts(controller.state())))
+  await controller.submitAudio(wav('第二句'), 500)
+  await first
+  await until(() => controller.state().phase === 'idle')
+  assert.equal(controller.state().timings.at(-1)?.pauseMs, 500)
+})
+
 test('thinking tags are stripped from a text reply and from the done message', async (t) => {
   const spoken = setup(t, () => Promise.resolve({ text: '<thinking>plan</thinking>已打开', calls: [] }))
   spoken.controller.command('打开')

@@ -4,10 +4,12 @@ import type { Context } from '@deepseek-ai/cordis'
 import type { DesktopHooks } from '../src/agent/loop.ts'
 import { DesktopBackend, type AskInPanel } from '../src/desktop/dsh-cua.ts'
 import { ElementLabels, judgeOperation, leavesComputerUse } from '../src/desktop/policy.ts'
+import { until } from './helpers.ts'
 
 type Listener = (...args: never[]) => unknown
 const live = (): AbortSignal => new AbortController().signal
 const settle = (): Promise<void> => new Promise((resolve) => { setTimeout(resolve, 5) })
+const followed = (h: { sent: unknown[] }): Promise<void> => until(() => h.sent.length > 0)
 
 const hooks = (answer: boolean | (() => Promise<boolean>) = true, asked: string[] = []): DesktopHooks => ({
   gate: () => Promise.resolve(), action: () => () => {}, policy: 'risky', access: 'ask',
@@ -42,6 +44,7 @@ function host(options: { tool?: boolean; status?: string } = {}) {
 test('an instruction is one user turn of the newest root session, and returns its closing text', async () => {
   const h = host()
   const result = make(h).run('打开备忘录', hooks(), live())
+  await followed(h)
   assert.match(h.sent[0]?.content[0]?.text ?? '', /^打开备忘录\n/)
   assert.deepEqual(h.sent[0]?.source, { kind: 'user' })
   h.claim(); h.say('先看看'); h.say('别的回合', 6); h.end('completed', 6); h.say('已打开'); h.say('<thinking> </thinking>'); h.end()
@@ -54,6 +57,7 @@ test('during the turn only cua_run_code runs, without a prompt; other turns are 
   assert.equal((await h.exec({ name: 'bash' })).kind, 'allow')
   const asked: string[] = []
   const result = backend.run('x', hooks(true, asked), live())
+  await followed(h)
   h.claim()
   assert.equal((await h.exec()).kind, 'allow')
   assert.equal((await h.exec({ name: 'bash' })).kind, 'deny')
@@ -70,6 +74,7 @@ test('opening an app and typing need no prompt; Enter does', async () => {
   const h = host()
   const asked: string[] = []
   const result = make(h).run('在微信里找张三', hooks(true, asked), live())
+  await followed(h)
   h.claim()
   h.tree('- [3] AXButton "搜索"\n- [4] AXButton "发送"')
   for (const [method, params] of [['getApp', {}], ['activate', {}], ['getState', {}], ['invoke', { appHandle: 'a', elementId: '3' }], ['typeText', { text: '张三' }]] as const) {
@@ -87,6 +92,7 @@ test('clicks on unnamed targets are asked once per instruction, unless the task 
     const h = host()
     const asked: string[] = []
     const result = make(h).run(instruction, hooks(true, asked), live())
+    await followed(h)
     h.claim()
     for (let i = 0; i < 3; i++) await h.op('click', { appHandle: 'a', x: i, y: 1 })
     assert.equal(asked.length, times, instruction)
@@ -98,6 +104,7 @@ test('a declined or failed approval denies the operation and ends the turn', asy
   for (const answer of [false, () => Promise.reject(new Error('panel gone'))]) {
     const h = host()
     const result = make(h).run('x', hooks(answer), live())
+    await followed(h)
     h.claim()
     assert.equal((await h.op('pressKey', { key: 'Return' })).kind, 'deny')
     assert.deepEqual(h.cancels.at(-1)?.[1], { keepInbox: true })
@@ -112,6 +119,7 @@ test('application access is asked in the panel and passes on exactly the chosen 
   let answer: string | undefined = 'Always allow'
   const result = make(h, null, 'darwin', (request) => { seen.push([request.summary, ...(request.choices ?? []).map(choice => choice.id)]); return Promise.resolve(answer) }).run('打开微信', hooks(), live())
   assert.equal(await h.question(), 'host', 'questions before the turn belong to the host')
+  await followed(h)
   h.claim()
   assert.deepEqual(await h.question(), { answers: [{ id: 'cua-app-access', selected: ['Always allow'] }] })
   assert.deepEqual(seen, [['允许操作“微信”', 'Always allow', 'Allow for this session', 'Deny']])
@@ -129,6 +137,7 @@ test('full access grants app access for the session and runs every operation wit
   const h = host()
   const asked: string[] = [], shown: string[] = []
   const result = make(h, null, 'darwin', () => assert.fail('must not ask')).run('给张三发消息', { ...hooks(true, asked), policy: 'never', access: 'full', action: (text) => { shown.push(text); return () => {} } }, live())
+  await followed(h)
   h.claim()
   assert.deepEqual(await h.question(), { answers: [{ id: 'cua-app-access', selected: ['Allow for this session'] }] })
   for (const [method, params] of [['getState', {}], ['paste', { text: '你好' }], ['pressKey', { key: 'Return' }]] as const) assert.equal((await h.op(method, params)).kind, 'allow')
@@ -145,6 +154,7 @@ test('ask with never still restricts tools and asks app consent, but does not pr
   const seen: string[][] = []
   const result = make(h, null, 'darwin', (request) => { seen.push([request.summary, ...(request.choices ?? []).map(choice => choice.id)]); return Promise.resolve('Allow for this session') })
     .run('打开备忘录', { ...hooks(true, asked), policy: 'never' }, live())
+  await followed(h)
   assert.match(h.sent[0]?.content[0]?.text ?? '', /只能使用 cua_run_code/)
   h.claim()
   assert.equal((await h.exec({ name: 'bash' })).kind, 'deny')
@@ -186,6 +196,7 @@ test('abort cancels the turn and waits for it to end; an unstarted instruction i
   let settled = false
   const result = make(h).run('x', hooks(), abort.signal).finally(() => { settled = true })
   result.catch(() => {})
+  await followed(h)
   h.claim(); abort.abort(new Error('interrupted')); await settle()
   assert.deepEqual(h.cancels, [[{ kind: 'user' }, { keepInbox: true }]])
   assert.equal(settled, false)
@@ -203,8 +214,80 @@ test('abort cancels the turn and waits for it to end; an unstarted instruction i
 test('a session failure is reported', async () => {
   const h = host()
   const result = make(h).run('x', hooks(), live())
+  await followed(h)
   h.claim(); h.end('error')
   await assert.rejects(result, /boom/)
+})
+
+test('a desktop turn lowers effort to low and restores the previous selection afterwards', async () => {
+  const h = host()
+  let selection = { provider: 'p', model: 'm', reasoningEffort: 'high' as string | undefined }
+  const selects: typeof selection[] = []
+  Object.assign(h.target, { model: {
+    current: () => selection,
+    select: (next: typeof selection) => { selects.push({ ...next }); selection = { ...next } },
+  } })
+  ;(h.ctx as unknown as { get: (key: string) => unknown }).get = ((original) => (key: string) =>
+    key === 'llm' ? { resolveModelInfo: async () => ({ reasoning: { efforts: [{ id: 'low' }, { id: 'high' }] } }) } : original(key)
+  )(h.ctx.get.bind(h.ctx))
+  const result = make(h).run('打开备忘录', hooks(), live())
+  await settle()
+  assert.equal(selection.reasoningEffort, 'low')
+  await followed(h)
+  h.claim(); h.end()
+  assert.equal(await result, '完成 / done')
+  assert.equal(selection.reasoningEffort, 'high')
+  assert.equal(selects[0]?.reasoningEffort, 'low')
+})
+
+test('a user model change during the desktop turn is kept', async () => {
+  const h = host()
+  let selection = { provider: 'p', model: 'm', reasoningEffort: 'high' as string | undefined }
+  Object.assign(h.target, { model: {
+    current: () => selection,
+    select: (next: typeof selection) => { selection = { ...next } },
+  } })
+  ;(h.ctx as unknown as { get: (key: string) => unknown }).get = ((original) => (key: string) =>
+    key === 'llm' ? { resolveModelInfo: async () => ({ reasoning: { efforts: [{ id: 'low' }, { id: 'high' }] } }) } : original(key)
+  )(h.ctx.get.bind(h.ctx))
+  const result = make(h).run('打开备忘录', hooks(), live())
+  await settle()
+  selection = { provider: 'p', model: 'm', reasoningEffort: 'high' }
+  await followed(h)
+  h.claim(); h.end()
+  await result
+  assert.equal(selection.reasoningEffort, 'high')
+})
+
+test('effort switching failures do not prevent the desktop turn, and agents without model still run', async () => {
+  const broken = host()
+  Object.assign(broken.target, { model: { current: () => { throw new Error('no model') }, select: () => { throw new Error('no') } } })
+  const first = make(broken).run('x', hooks(), live())
+  await followed(broken)
+  broken.claim(); broken.say('好'); broken.end()
+  assert.equal(await first, '好')
+
+  const plain = host()
+  const second = make(plain).run('x', hooks(), live())
+  await followed(plain)
+  plain.claim(); plain.say('也好'); plain.end()
+  assert.equal(await second, '也好')
+})
+
+test('an empty desktop reasoningEffort leaves the session selection alone', async () => {
+  const h = host()
+  let selection = { provider: 'p', model: 'm', reasoningEffort: 'high' as string | undefined }
+  Object.assign(h.target, { model: {
+    current: () => selection,
+    select: (next: typeof selection) => { selection = { ...next } },
+  } })
+  const backend = new DesktopBackend(h.ctx, () => null, noPanel, 'darwin', '')
+  const result = backend.run('x', hooks(), live())
+  await settle()
+  assert.equal(selection.reasoningEffort, 'high')
+  await followed(h)
+  h.claim(); h.say('ok'); h.end()
+  assert.equal(await result, 'ok')
 })
 
 test('unsupported platforms, missing tools and busy sessions explain themselves', async () => {

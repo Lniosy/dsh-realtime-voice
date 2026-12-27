@@ -22,7 +22,7 @@ export function apply(ctx: Context, config: PluginConfig): void {
   // The closure is read only after construction, when the panel or an instruction asks for a session.
   const holder: { controller?: VoiceController } = {}
   const desktop = new DesktopBackend(ctx, () => holder.controller?.selectedSession ?? null,
-    async (request, signal) => await holder.controller?.choose(request, signal))
+    async (request, signal) => await holder.controller?.choose(request, signal), process.platform, config.desktop.reasoningEffort)
   const controller = new VoiceController({
     config, desktop,
     recognizer: createRecognizer(() => ctx.get('speechToText'), config.asr),

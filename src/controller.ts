@@ -12,6 +12,7 @@ import type { Recognizer } from './voice/asr.ts'
 const MAX_ENTRIES = 200
 const MAX_HISTORY = 6
 const MAX_TIMINGS = 20
+const MAX_CANCELLED = 32
 /** A panel that reloads reconnects well within this time. */
 const DISCONNECT_GRACE_MS = 5000
 
@@ -50,6 +51,7 @@ interface Run {
 
 interface Speculation {
   readonly id: string
+  readonly wav: Uint8Array
   readonly controller: AbortController
   readonly recognition: Promise<string>
   dropped: boolean
@@ -73,6 +75,9 @@ interface Clock {
 type Answer = boolean | string
 
 type Listener = (state: VoiceState) => void
+
+const freshClock = (pauseMs = 0, recognitionMs = 0, speechEndedAt = performance.now()): Clock =>
+  ({ speechEndedAt, pauseMs, recognitionMs, observeMs: 0, decideMs: 0, actMs: 0, path: 'slow' })
 
 export class VoiceController {
   private readonly listeners = new Set<Listener>()
@@ -100,11 +105,11 @@ export class VoiceController {
   private disposed = false
   private speculation: Speculation | undefined
   private inflight = 0
-  private prefetch: { promise: Promise<CachedView>; } | undefined
-  private clock: Clock | undefined
+  private observeFlight: Promise<void> | undefined
+  private latestView: CachedView | undefined
   private timings: InstructionTiming[] = []
-  /** Cleared by stop(), so a late commit cannot upload the sentence again. */
-  private liveSpeech = true
+  /** Speculations cancelled by stop(), or that already triggered STOP. */
+  private readonly cancelledSpecs = new Set<string>()
 
   constructor(private readonly deps: ControllerDeps) {
     this.target = deps.config.target
@@ -193,7 +198,6 @@ export class VoiceController {
 
   /** The user began to speak: hold the next action until the sentence is understood. */
   speechStart(): void {
-    this.liveSpeech = true
     this.setSpeaking(true)
     this.prefetchView()
   }
@@ -203,10 +207,11 @@ export class VoiceController {
 
   private prefetchView(): void {
     const fast = this.deps.fast
-    if (!fast?.status().available) return
+    if (!fast?.status().available || this.observeFlight) return
     const signal = this.epoch.signal
-    this.prefetch = { promise: fast.observe(signal).then(view => ({ view, at: performance.now() })) }
-    this.prefetch.promise.catch(() => { /* Used later if still fresh. */ })
+    const flight = fast.observe(signal).then((view) => { this.latestView = { view, at: performance.now() } }, () => {})
+      .finally(() => { if (this.observeFlight === flight) this.observeFlight = undefined })
+    this.observeFlight = flight
   }
 
   private setSpeaking(value: boolean): void {
@@ -239,23 +244,32 @@ export class VoiceController {
     }
   }
 
+  private rememberCancelled(id: string): void {
+    this.cancelledSpecs.add(id)
+    if (this.cancelledSpecs.size > MAX_CANCELLED) {
+      const oldest = this.cancelledSpecs.values().next().value
+      if (oldest !== undefined) this.cancelledSpecs.delete(oldest)
+    }
+  }
+
   /** Start recognition of a pause. The text is applied only after commit, except a stop word. */
   speculate(id: string, wav: Uint8Array): void {
-    if (!this.liveSpeech || this.deps.config.asr.speculative === false) return
+    if (this.deps.config.asr.speculative === false) return
     if (this.inflight > 0) return
+    this.prefetchView()
     const controller = new AbortController()
     const onStop = (): void => { controller.abort(this.epoch.signal.reason) }
     this.epoch.signal.addEventListener('abort', onStop, { once: true })
     this.inflight++
     const recognition = this.deps.recognizer.transcribe(wav, controller.signal)
-    const spec: Speculation = { id, controller, recognition, dropped: false, settled: false, failed: false, halted: false, text: '' }
+    const spec: Speculation = { id, wav, controller, recognition, dropped: false, settled: false, failed: false, halted: false, text: '' }
     this.speculation = spec
     recognition.then((text) => {
       spec.settled = true
       spec.text = text
       this.inflight--
       if (spec.dropped || controller.signal.aborted) return
-      if (STOP.test(bare(text))) { spec.halted = true; this.command(text) }
+      if (STOP.test(bare(text))) { spec.halted = true; this.rememberCancelled(id); this.command(text) }
     }, () => {
       spec.settled = true
       spec.failed = true
@@ -263,28 +277,30 @@ export class VoiceController {
     })
   }
 
-  /** Apply a committed speculation, or ask the panel for the full sentence when that request is missing or failed. */
-  commitSpeculative(id: string, pauseMs = 0): Promise<boolean> {
-    if (!this.liveSpeech) return Promise.resolve(false)
+  /** Apply a committed speculation. fallback is true only when the id is unknown. */
+  commitSpeculative(id: string, pauseMs = 0): boolean {
+    if (this.cancelledSpecs.has(id)) return false
     const spec = this.speculation
-    if (!spec || spec.id !== id || spec.dropped) return Promise.resolve(true)
+    if (!spec || spec.id !== id || spec.dropped) return true
     const { signal } = this.epoch
     this.transcribing++
     this.setSpeaking(false)
+    this.prefetchView()
     this.publish()
     const ended = performance.now()
-    let fallback = false
     const done = this.commits.then(async () => {
       try {
-        const text = await spec.recognition
-        if (signal.aborted || spec.dropped) return
-        if (spec.failed) { fallback = true; return }
-        if (spec.halted) return
-        this.clock = { speechEndedAt: ended, pauseMs, recognitionMs: Math.max(0, performance.now() - ended), observeMs: 0, decideMs: 0, actMs: 0, path: 'slow' }
+        let text: string
+        try { text = await spec.recognition } catch {
+          if (signal.aborted || spec.dropped || this.cancelledSpecs.has(id)) return
+          text = await this.deps.recognizer.transcribe(spec.wav, signal)
+        }
+        if (signal.aborted || spec.dropped || this.cancelledSpecs.has(id) || spec.halted) return
+        const clock = freshClock(pauseMs, Math.max(0, performance.now() - ended), ended - pauseMs)
         if (bare(text) === '') this.log('notice', '没有听清 / nothing recognised')
-        else this.command(text)
-      } catch {
-        fallback = !signal.aborted && !spec.dropped
+        else this.command(text, clock)
+      } catch (error) {
+        if (!signal.aborted) this.log('error', errorText(error))
       } finally {
         this.transcribing--
         if (this.speculation === spec) this.speculation = undefined
@@ -292,8 +308,8 @@ export class VoiceController {
         this.publish()
       }
     })
-    this.commits = done.then(() => {})
-    return done.then(() => fallback)
+    this.commits = done.then(() => {}, () => {})
+    return false
   }
 
   /** Ignore a speculative result. The recognition itself is left running: aborting would kill the local worker. */
@@ -306,10 +322,10 @@ export class VoiceController {
 
   /** Recognise one sentence. Recognition runs in parallel; results apply in the order they were spoken. */
   submitAudio(wav: Uint8Array, pauseMs = 0): Promise<void> {
-    if (!this.liveSpeech) return Promise.resolve()
     const { signal } = this.epoch
     this.transcribing++
     this.setSpeaking(false)
+    this.prefetchView()
     this.publish()
     const ended = performance.now()
     const recognition = this.deps.recognizer.transcribe(wav, signal)
@@ -318,9 +334,9 @@ export class VoiceController {
       try {
         const text = await recognition
         if (signal.aborted) return
-        this.clock = { speechEndedAt: ended, pauseMs, recognitionMs: Math.max(0, performance.now() - ended), observeMs: 0, decideMs: 0, actMs: 0, path: 'slow' }
+        const clock = freshClock(pauseMs, Math.max(0, performance.now() - ended), ended - pauseMs)
         if (bare(text) === '') this.log('notice', '没有听清 / nothing recognised')
-        else this.command(text)
+        else this.command(text, clock)
       } catch (error) {
         if (!signal.aborted) this.log('error', errorText(error))
       } finally {
@@ -334,7 +350,7 @@ export class VoiceController {
   // ── instructions ─────────────────────────────────────────────────────────
 
   /** Apply one utterance: a stop word, an answer to the open confirmation, or a new instruction. */
-  command(input: string): void {
+  command(input: string, clock?: Clock): void {
     const text = clip(input.trim(), 2000)
     const word = bare(text)
     if (word === '') return
@@ -348,7 +364,7 @@ export class VoiceController {
         return
       }
     }
-    void this.start(text, 'panel').settled.catch(() => { /* Reported in the action stream. */ })
+    void this.start(text, 'panel', clock).settled.catch(() => { /* Reported in the action stream. */ })
   }
 
   /** Run an instruction on behalf of an Agent. Aborting `signal` stops only this instruction. */
@@ -361,13 +377,13 @@ export class VoiceController {
     try { return await run.settled } finally { signal.removeEventListener('abort', onAbort) }
   }
 
-  private start(instruction: string, source: Run['source']): Run {
+  private start(instruction: string, source: Run['source'], clock?: Clock): Run {
     const previous = this.run
     previous?.controller.abort(new VoiceError('SUPERSEDED', '被新指令打断 / replaced by a new instruction'))
     this.pending?.settle(false)
     this.log('utterance', source === 'tool' ? `[Agent] ${instruction}` : instruction)
     const controller = new AbortController()
-    const run: Run = { controller, source, settled: this.execute(instruction, source, controller.signal, previous?.settled) }
+    const run: Run = { controller, source, settled: this.execute(instruction, source, controller.signal, previous?.settled, clock) }
     this.run = run
     this.loopPhase = 'thinking'
     this.publish()
@@ -376,36 +392,42 @@ export class VoiceController {
     return run
   }
 
-  private finishTiming(path: string): InstructionTiming {
-    const clock = this.clock ?? { speechEndedAt: performance.now(), pauseMs: 0, recognitionMs: 0, observeMs: 0, decideMs: 0, actMs: 0, path }
+  private finishTiming(clock: Clock, path: string): InstructionTiming {
     const timing: InstructionTiming = {
       path, pauseMs: clock.pauseMs, recognitionMs: clock.recognitionMs, observeMs: clock.observeMs,
       decideMs: clock.decideMs, actMs: clock.actMs, totalMs: Math.max(0, performance.now() - clock.speechEndedAt),
     }
     this.timings = [...this.timings, timing].slice(-MAX_TIMINGS)
-    this.clock = undefined
     return timing
   }
 
-  private report(kind: 'done' | 'notice', message: string, path: string): void {
-    const timing = this.finishTiming(path)
+  private report(kind: 'done' | 'notice', message: string, path: string, clock: Clock): void {
+    const timing = this.finishTiming(clock, path)
     this.log(kind, `${message} · ${compactTiming(timing)}`)
   }
 
   private async cachedView(): Promise<CachedView | undefined> {
-    const pending = this.prefetch
-    this.prefetch = undefined
-    if (!pending) return undefined
-    try { return await pending.promise } catch { return undefined }
+    if (this.observeFlight) await this.observeFlight
+    return this.latestView
   }
 
-  private async execute(instruction: string, source: Run['source'], signal: AbortSignal, previous: Promise<unknown> | undefined): Promise<LoopResult> {
+  private async execute(instruction: string, source: Run['source'], signal: AbortSignal, previous: Promise<unknown> | undefined, given?: Clock): Promise<LoopResult> {
     // Backends stop promptly on abort; waiting for them keeps two instructions from acting at once.
     await previous?.catch(() => {})
     const steps: string[] = []
     const remember = (outcome: string): void => { this.history = [...this.history, { instruction, outcome, steps: [...steps] }].slice(-MAX_HISTORY) }
-    const clock = this.clock ?? { speechEndedAt: performance.now(), pauseMs: 0, recognitionMs: 0, observeMs: 0, decideMs: 0, actMs: 0, path: 'slow' }
-    this.clock = clock
+    const clock = given ?? freshClock()
+    const action = (text: string) => {
+      const id = this.log('action', text, 'running')
+      return (status: Exclude<EntryStatus, 'running'>, detail?: string) => { this.settleEntry(id, status, detail) }
+    }
+    const phase = (next: 'thinking' | 'acting'): void => { if (!signal.aborted) { this.loopPhase = next; this.publish() } }
+    const confirm = async (request: Omit<ConfirmRequest, 'id'>, abort: AbortSignal) => await this.confirm(request, abort) !== false
+    const decide = async (request: DecideRequest, abort: AbortSignal): Promise<Decision> => {
+      const started = performance.now()
+      try { return await this.deps.decide(request, abort) }
+      finally { clock.decideMs += performance.now() - started }
+    }
     try {
       signal.throwIfAborted()
       const fast = this.deps.fast
@@ -413,66 +435,47 @@ export class VoiceController {
         && !skipFastPath(instruction)
       if (wantFast && fast) {
         const access = this.access
-        const confirm = access === 'full' ? { browser: 'never', desktop: 'never' } as const : this.deps.config.confirm
+        const confirmRules = access === 'full' ? { browser: 'never', desktop: 'never' } as const : this.deps.config.confirm
         const cached = await this.cachedView()
         const apps = fast.apps(signal)
-        const outcome = await runFast(instruction, access, fast, this.deps.desktop, {
-          gate: (abort) => this.gate(abort),
-          phase: (phase) => { if (!signal.aborted) { this.loopPhase = phase; this.publish() } },
-          action: (text) => {
-            const id = this.log('action', text, 'running')
-            return (status: Exclude<EntryStatus, 'running'>, detail?: string) => { this.settleEntry(id, status, detail) }
-          },
-          decide: async (request, abort) => {
-            const started = performance.now()
-            try { return await this.deps.decide(request, abort) }
-            finally { clock.decideMs += performance.now() - started }
-          },
+        apps.catch(() => { /* runFast awaits this; abort may throw first. */ })
+        const desktop = this.deps.desktop.status().available ? this.deps.desktop : undefined
+        const outcome = await runFast(instruction, access, fast, desktop, {
+          gate: (abort) => this.gate(abort), phase, action, decide,
         }, signal, cached, apps)
         clock.observeMs += outcome.timing.observeMs
         clock.actMs += outcome.timing.actMs
         if (outcome.kind === 'done') {
           remember(`done: ${outcome.message}`)
-          this.report('done', outcome.message, 'fast')
+          this.report('done', outcome.message, 'fast', clock)
           return { completed: true, steps, message: outcome.message }
         }
-        if (outcome.kind === 'handover' && outcome.to === 'desktop') {
+        if (outcome.kind === 'failed' || (outcome.kind === 'fallback' && outcome.acted)) {
+          remember(`failed: ${outcome.message}`)
+          this.report('notice', outcome.message || '操作失败 / action failed', 'fast', clock)
+          return { completed: false, steps, message: outcome.message }
+        }
+        const toDesktop = outcome.kind === 'handover' && (outcome.to === 'desktop' || (outcome.to === 'browser' && this.target === 'desktop'))
+        if (toDesktop) {
           const actAt = performance.now()
           const message = await this.deps.desktop.run(instruction, {
-            gate: (abort) => this.gate(abort),
-            confirm: async (request, abort) => await this.confirm(request, abort) !== false,
-            action: (text) => {
-              const id = this.log('action', text, 'running')
-              return (status: Exclude<EntryStatus, 'running'>, detail?: string) => { this.settleEntry(id, status, detail) }
-            },
-            policy: confirm.desktop, access,
+            gate: (abort) => this.gate(abort), confirm, action, policy: confirmRules.desktop, access,
           }, signal)
           clock.actMs += performance.now() - actAt
           remember(`done: ${message}`)
-          this.report('done', message, 'handover-desktop')
+          this.report('done', message, 'handover-desktop', clock)
           return { completed: true, steps, message }
         }
         if (outcome.kind === 'handover' && outcome.to === 'browser') {
           const { browser } = await this.route(source, true)
           if (!browser) throw new VoiceError('UNAVAILABLE', 'Browser control is not available', true)
-          const options = { ...this.deps.config.loop, confirmBrowser: confirm.browser, confirmDesktop: confirm.desktop, access, platform: process.platform }
+          const options = { ...this.deps.config.loop, confirmBrowser: confirmRules.browser, confirmDesktop: confirmRules.desktop, access, platform: process.platform }
           const result = await runInstruction(instruction, this.history, {
-            decide: this.deps.decide, browser, gate: (abort) => this.gate(abort),
-            confirm: async (request, abort) => await this.confirm(request, abort) !== false,
-            phase: (phase) => { if (!signal.aborted) { this.loopPhase = phase; this.publish() } },
-            action: (text) => {
-              const id = this.log('action', text, 'running')
-              return (status: Exclude<EntryStatus, 'running'>, detail?: string) => { this.settleEntry(id, status, detail) }
-            },
+            decide, browser, gate: (abort) => this.gate(abort), confirm, phase, action,
           }, options, signal, steps)
           remember(result.completed ? `done: ${result.message}` : `not completed: ${result.message}`)
-          this.report(result.completed ? 'done' : 'notice', result.message, 'handover-browser')
+          this.report(result.completed ? 'done' : 'notice', result.message, 'handover-browser', clock)
           return result
-        }
-        if (outcome.acted) {
-          remember(`failed: ${outcome.message}`)
-          this.report('notice', outcome.message || '操作失败 / action failed', 'fast')
-          return { completed: false, steps, message: outcome.message }
         }
       }
 
@@ -481,30 +484,20 @@ export class VoiceController {
       const { loop } = this.deps.config
       // Fixed for the whole instruction: a switch in the panel applies from the next one.
       const access = this.access
-      const confirm = access === 'full' ? { browser: 'never', desktop: 'never' } as const : this.deps.config.confirm
+      const confirmRules = access === 'full' ? { browser: 'never', desktop: 'never' } as const : this.deps.config.confirm
       const hooks = {
         gate: (abort: AbortSignal) => this.gate(abort),
-        confirm: async (request: Omit<ConfirmRequest, 'id'>, abort: AbortSignal) => await this.confirm(request, abort) !== false,
-        phase: (phase: 'thinking' | 'acting') => { if (!signal.aborted) { this.loopPhase = phase; this.publish() } },
-        action: (text: string) => {
-          const id = this.log('action', text, 'running')
-          return (status: Exclude<EntryStatus, 'running'>, detail?: string) => { this.settleEntry(id, status, detail) }
-        },
+        confirm, phase, action,
       }
-      const options = { ...loop, confirmBrowser: confirm.browser, confirmDesktop: confirm.desktop, access, platform: process.platform }
-      const decide = async (request: DecideRequest, abort: AbortSignal): Promise<Decision> => {
-        const started = performance.now()
-        try { return await this.deps.decide(request, abort) }
-        finally { clock.decideMs += performance.now() - started }
-      }
+      const options = { ...loop, confirmBrowser: confirmRules.browser, confirmDesktop: confirmRules.desktop, access, platform: process.platform }
       // With only the desktop selected there is nothing to route, so the session gets the instruction at once.
       const actAt = performance.now()
       const result = desktop && !browser
-        ? { completed: true, steps, message: await desktop.run(instruction, { ...hooks, policy: confirm.desktop, access }, signal) }
+        ? { completed: true, steps, message: await desktop.run(instruction, { ...hooks, policy: confirmRules.desktop, access }, signal) }
         : await runInstruction(instruction, this.history, { decide, browser, desktop, ...hooks }, options, signal, steps)
       clock.actMs += desktop && !browser ? performance.now() - actAt : 0
       remember(result.completed ? `done: ${result.message}` : `not completed: ${result.message}`)
-      this.report(result.completed ? 'done' : 'notice', result.message, desktop && !browser ? 'desktop' : 'slow')
+      this.report(result.completed ? 'done' : 'notice', result.message, desktop && !browser ? 'desktop' : 'slow', clock)
       return result
     } catch (error) {
       if (signal.aborted) {
@@ -513,7 +506,6 @@ export class VoiceController {
         throw signal.reason
       }
       remember(`failed: ${errorText(error)}`)
-      this.clock = undefined
       this.log('error', errorText(error))
       throw error
     }
@@ -596,11 +588,12 @@ export class VoiceController {
   /** Emergency stop: abort the instruction, the open confirmation and all speech still being recognised. */
   stop(reason = '已急停 / stopped'): void {
     const error = new VoiceError('STOPPED', reason)
+    if (this.speculation) this.rememberCancelled(this.speculation.id)
     this.epoch.abort(error)
     this.epoch = new AbortController()
     this.speculation = undefined
-    this.prefetch = undefined
-    this.liveSpeech = false
+    this.observeFlight = undefined
+    this.latestView = undefined
     this.setSpeaking(false)
     this.run?.controller.abort(error)
     this.publish()

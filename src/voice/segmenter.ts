@@ -41,8 +41,9 @@ export class Segmenter {
   private silenceMs = 0
   private spokenMs = 0
   private speculated = false
+  private collecting = false
   private pad: Float32Array[] = []
-  private spoken: Float32Array[] = []
+  private collected: Float32Array[] = []
   private readonly processor: FrameProcessor
   private queue: Promise<void> = Promise.resolve()
   private readonly msPerFrame: number
@@ -50,7 +51,7 @@ export class Segmenter {
 
   constructor(frameSamples: number, private settings: VadSettings, private readonly events: SegmenterEvents, private speculative = true) {
     this.msPerFrame = frameSamples / SAMPLE_RATE * 1000
-    this.padFrames = Math.max(1, Math.round(PRE_SPEECH_PAD_MS / this.msPerFrame))
+    this.padFrames = Math.max(1, Math.floor(PRE_SPEECH_PAD_MS / this.msPerFrame))
     this.processor = new FrameProcessor(() => Promise.resolve({ isSpeech: this.probability, notSpeech: 1 - this.probability }), () => {},
       Segmenter.options(settings), this.msPerFrame)
     this.processor.resume()
@@ -62,6 +63,8 @@ export class Segmenter {
       redemptionMs: settings.silenceMs, minSpeechMs: settings.minSpeechMs, preSpeechPadMs: PRE_SPEECH_PAD_MS, submitUserSpeechOnPause: false,
     }
   }
+
+  private negativeThreshold(): number { return Math.max(0.05, this.settings.speechThreshold - 0.15) }
 
   configure(settings: VadSettings, speculative = this.speculative): void {
     this.settings = settings
@@ -96,24 +99,28 @@ export class Segmenter {
   }
 
   private track(probability: number, frame: Float32Array): void {
-    if (!this.announced) {
+    if (this.processor.speaking && !this.collecting) {
+      this.collecting = true
+      this.collected = [...this.pad]
+    }
+    if (!this.collecting) {
       this.pad = [...this.pad, frame].slice(-this.padFrames)
       return
     }
-    this.spoken.push(frame)
+    this.collected.push(frame)
     this.spokenMs += this.msPerFrame
-    const speaking = probability >= this.settings.speechThreshold
-    if (speaking) {
+    if (probability >= this.negativeThreshold()) {
       if (this.speculated) this.dropSpeculation()
       this.silenceMs = 0
       return
     }
+    if (!this.announced) return
     this.silenceMs += this.msPerFrame
     if (!this.speculative || this.speculated || this.events.onSpeculative === undefined) return
     if (this.settings.silenceMs <= SPECULATIVE_MS) return
     if (this.silenceMs < SPECULATIVE_MS || this.spokenMs > SPECULATIVE_MAX_MS) return
     this.speculated = true
-    this.events.onSpeculative(concat([...this.pad, ...this.spoken]))
+    this.events.onSpeculative(concat(this.collected))
   }
 
   private dropSpeculation(): void {
@@ -124,7 +131,8 @@ export class Segmenter {
 
   private clearAudio(): void {
     this.pad = []
-    this.spoken = []
+    this.collected = []
+    this.collecting = false
     this.silenceMs = 0
     this.spokenMs = 0
   }

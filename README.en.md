@@ -188,6 +188,7 @@ In the default `launch` mode the browser uses its own profile at `$DSH_HOME/real
 | `chromium.headless` | `false` | No window |
 | `ego.command` | `""` | Path of `ego-browser`; empty searches `PATH` and `~/.local/bin` |
 | `ego.timeoutMs` | `30000` | Per ego call |
+| `desktop.reasoningEffort` | `low` | Reasoning effort of the desktop turn. Empty leaves the session selection alone. The default is `low`, not `off`, because this turn checks message recipients |
 | `registerTools` | `true` | Offer the two Agent tools |
 
 To override, add to `$DSH_HOME/profiles/<name>/cordis.patch.yml`:
@@ -214,7 +215,7 @@ A patch replaces the whole `config` of the row; it does not merge with an earlie
 | "choose a default model in DSH" | Select a default model, or set `model.provider` and `model.model` |
 | Browser not found | Install Chrome or Edge, or set `chromium.executablePath` |
 | ego not detected | Set `ego.command` |
-| Each step takes many seconds | Mostly model latency. For the browser, set `model.provider` and `model.model` to a fast one that supports tool calls, with a low `model.reasoningEffort`. For desktop apps, the session's model matters, not `model.*` |
+| Each step takes many seconds | Mostly model latency. For the browser, set `model.provider` and `model.model` to a fast one that supports tool calls, with a low `model.reasoningEffort`. For desktop apps, the turn uses `desktop.reasoningEffort` (`low` by default); empty keeps the session's current effort |
 | Desktop unavailable | macOS or Windows; an open, idle session with Computer Use on |
 | Actions wait while nobody speaks | Background noise is being heard as speech; raise `vad.speechThreshold` |
 | Sentences cut in two | Move the pause slider up |

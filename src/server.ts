@@ -105,7 +105,7 @@ export function registerRoutes(ctx: Context, controller: VoiceController): void 
     } else if (event === 'commit') {
       if (typeof body.id !== 'string' || body.id === '') throw new HttpError(400, 'id is required')
       const pauseMs = typeof body.pauseMs === 'number' && Number.isFinite(body.pauseMs) ? body.pauseMs : 0
-      const fallback = await controller.commitSpeculative(body.id, pauseMs)
+      const fallback = controller.commitSpeculative(body.id, pauseMs)
       json(res, 200, { ok: true, fallback })
       return
     } else throw new HttpError(400, 'Unknown speech event')
