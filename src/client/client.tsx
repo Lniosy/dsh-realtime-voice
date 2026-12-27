@@ -143,7 +143,7 @@ export function apply(ctx: Context): void {
             <input type="range" min={300} max={2000} step={100} value={silence} onChange={(event) => { client.setSilence(Number(event.target.value)) }} /></label>
         </div>
         {problems.map(problem => <div key={problem} className="rtv-note">{problem}</div>)}
-        {voice && !voice.capabilities.fast.available && /权限|permission|Accessibility|Screen Recording|辅助功能|屏幕录制/.test(voice.capabilities.fast.detail)
+        {voice?.capabilities.fast?.detail.includes('未授予')
           ? <div className="rtv-note">{t('fastPermission')} <button type="button" onClick={() => { client.enableFast() }}>{t('enableFast')}</button></div>
           : null}
         {usesDesktop && voice.access === 'ask' && voice.capabilities.desktop.available ? <div className="rtv-note">{t('desktopHint')}</div> : null}

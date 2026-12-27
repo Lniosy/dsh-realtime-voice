@@ -260,3 +260,14 @@ test('stdin errors are ignored', async () => {
   await desktop.apps(live())
   await desktop.dispose()
 })
+
+test('the panel is told when a probe changes the permissions, and only then', async () => {
+  let changes = 0
+  const desktop = createNativeDesktop({ spawn: () => fakeHelper({ screenRecording: false }).child, platform: 'darwin', onChange: () => { changes++ } })
+  await desktop.apps(live())
+  assert.equal(changes, 1)
+  assert.match(desktop.status().detail, /未授予屏幕录制/, 'the panel offers the button for a missing Screen Recording grant too')
+  await desktop.apps(live())
+  assert.equal(changes, 1)
+  await desktop.dispose()
+})

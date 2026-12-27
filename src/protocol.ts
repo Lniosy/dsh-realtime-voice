@@ -79,7 +79,8 @@ export interface VoiceState {
     readonly chromium: Capability
     readonly ego: Capability
     readonly desktop: Capability
-    readonly fast: Capability
+    /** Absent while a page newer than the running host is open, until DSH restarts. */
+    readonly fast?: Capability
   }
   readonly vad: VadSettings
   /** When true, the panel may upload a sentence early and later commit or drop it. */

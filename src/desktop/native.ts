@@ -20,6 +20,8 @@ export interface NativeDesktopOptions {
   readonly timeoutMs?: number
   readonly platform?: NodeJS.Platform
   readonly spawn?: (binary: string) => NativeChild
+  /** Called when a probe finds that the permissions differ from the last known ones. */
+  readonly onChange?: () => void
 }
 
 export interface NativeDesktop extends FastDesktop {
@@ -37,6 +39,8 @@ interface Pending {
 
 const DEFAULT_TIMEOUT_MS = 4000
 const PROBE_EVERY_MS = 3000
+/** How long to watch for the user finishing in System Settings after the prompt. */
+const GRANT_WATCH_MS = 180_000
 
 const defaultBinary = (): string => {
   const here = dirname(fileURLToPath(import.meta.url))
@@ -67,7 +71,15 @@ export function createNativeDesktop(options: NativeDesktopOptions = {}): NativeD
   let permission: { accessibility: boolean; screenRecording: boolean } | undefined
   let lastProbeAt = 0
   let probing = false
+  let grantWatch: NodeJS.Timeout | undefined
   const pending = new Map<number, Pending>()
+
+  const learn = (result: { accessibility?: unknown; screenRecording?: unknown } | undefined): void => {
+    const next = { accessibility: result?.accessibility === true, screenRecording: result?.screenRecording === true }
+    const changed = permission?.accessibility !== next.accessibility || permission.screenRecording !== next.screenRecording
+    permission = next
+    if (changed) options.onChange?.()
+  }
 
   const detailNow = (): { available: boolean; detail: string } => {
     if (platform !== 'darwin') return unavailable('快速桌面仅支持 macOS / the fast desktop path supports macOS only')
@@ -223,7 +235,7 @@ export function createNativeDesktop(options: NativeDesktopOptions = {}): NativeD
 
   const readStatus = async (signal: AbortSignal): Promise<void> => {
     const result = await request('status', {}, signal, false) as { accessibility?: unknown; screenRecording?: unknown }
-    permission = { accessibility: result.accessibility === true, screenRecording: result.screenRecording === true }
+    learn(result)
   }
 
   const probe = async (signal: AbortSignal, needAX: boolean): Promise<void> => {
@@ -253,7 +265,7 @@ export function createNativeDesktop(options: NativeDesktopOptions = {}): NativeD
       if (cut < 0) return
       try {
         const message = JSON.parse(local.slice(0, cut)) as { result?: { accessibility?: unknown; screenRecording?: unknown } }
-        permission = { accessibility: message.result?.accessibility === true, screenRecording: message.result?.screenRecording === true }
+        learn(message.result)
       } catch { /* Keep the previous permission snapshot. */ }
       done()
     })
@@ -261,7 +273,7 @@ export function createNativeDesktop(options: NativeDesktopOptions = {}): NativeD
     proc.on('error', () => { probing = false })
     try { proc.stdin?.write(`${JSON.stringify({ id: 1_000_000, method: 'status', params: {} })}\n`) }
     catch { done() }
-    setTimeout(done, 1500)
+    setTimeout(done, 1500).unref()
   }
 
   const viewOf = (value: unknown): FastView => {
@@ -281,8 +293,18 @@ export function createNativeDesktop(options: NativeDesktopOptions = {}): NativeD
       await request('requestPermissions', {}, signal, false)
       const proc = child
       if (proc) { stopProc(proc); dropChild(proc) }
-      permission = undefined
       await readStatus(signal)
+      clearInterval(grantWatch)
+      const until = Date.now() + GRANT_WATCH_MS
+      grantWatch = setInterval(() => {
+        if (disposed || Date.now() > until || (permission?.accessibility && permission.screenRecording)) {
+          // The long-lived helper cannot see a new Screen Recording grant, so the next request starts a fresh one.
+          if (child && pending.size > 0 && !disposed) return
+          clearInterval(grantWatch)
+          if (child && !disposed) { const old = child; stopProc(old); dropChild(old) }
+        } else backgroundProbe()
+      }, PROBE_EVERY_MS + 100)
+      grantWatch.unref()
     },
     async apps(signal) {
       await probe(signal, false)
@@ -320,6 +342,7 @@ export function createNativeDesktop(options: NativeDesktopOptions = {}): NativeD
     },
     async dispose() {
       disposed = true
+      clearInterval(grantWatch)
       const proc = child
       failPending(false, 'The native desktop helper was disposed')
       dropChild()

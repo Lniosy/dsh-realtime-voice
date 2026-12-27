@@ -29,7 +29,7 @@ export function apply(ctx: Context, config: PluginConfig): void {
     recognizer: createRecognizer(() => ctx.get('speechToText'), config.asr),
     browsers: { chromium: new ChromiumBackend(config.chromium, dataDir), ego: new EgoBackend(config.ego) },
     decide: createDecide(ctx, config.model),
-    fast: createNativeDesktop(),
+    fast: createNativeDesktop({ onChange: () => { holder.controller?.sessionsChanged() } }),
   })
   holder.controller = controller
   ctx.effect(() => () => controller.dispose(), 'realtime-voice: controller')
