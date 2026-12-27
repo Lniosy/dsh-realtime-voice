@@ -14,6 +14,7 @@ export interface DecideRequest {
   readonly system: string
   readonly prompt: string
   readonly tools: readonly ActionSchema[]
+  readonly maxTokens?: number
 }
 
 export interface Decision { readonly text: string; readonly calls: readonly ToolCall[] }

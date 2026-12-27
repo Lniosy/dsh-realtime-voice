@@ -6,6 +6,8 @@ A DeepSeek Harness (DSH) plugin for controlling a browser and desktop apps by vo
 
 It is near-real-time, not full duplex: speech is cut at pauses, each segment is recognised as a whole, and a fast language model chooses the actions one step at a time. There is no spoken reply.
 
+To shorten the time from speech to action: the default pause is 500 ms instead of 800 ms; after a 250 ms pause the panel uploads the sentence so far, and when the sentence really ends it only commits that result. When a local desktop helper is available, a desktop instruction first tries to open an app directly, or to take one observation and one model call. Model calls use the lowest reasoning effort the chosen model lists, without changing your DSH session or global model settings.
+
 ## Requirements
 
 - DSH `>=0.3.0-rc.5 <0.5.0-0`.
@@ -66,6 +68,8 @@ The host service has its own setting. In the bundle's "Automatic" mode it uses D
 
 The `dsh` launcher reads `DEEPSEEK_API_KEY` from your shell, from `.env` in the directory you start it in, or from `$DSH_HOME/.env` (normally `~/.dsh/.env`). Desktop apps started from the Finder do not see variables set in your shell.
 
+`asr.speculative` is on by default. After a 250 ms pause the panel uploads the sentence so far and recognition starts; if speech resumes, that result is ignored, but the recognition request is not cancelled. Cloud recognition is billed by duration, so a discarded early pass bills the same sentence twice. Set `asr.speculative` to `false` to avoid that extra cost.
+
 ## Targets
 
 | Panel option | Controls |
@@ -85,6 +89,8 @@ The `access` setting, also the "Permission" selector in the panel, has two value
 ### Desktop apps
 
 A desktop instruction is sent as a normal message to a DSH session: the one selected in the panel, or the newest. It appears in that conversation, and that session's model carries it out, so it is slower than browser control. Stopping or a new instruction cancels the turn. The session must be idle and have Computer Use enabled. macOS needs Accessibility and Screen Recording permission.
+
+When the local fast desktop helper is available and the target is Automatic or Desktop apps, a panel instruction first takes the fast path: if the whole sentence opens or switches to one installed app, that app is opened with no model call; otherwise the front window is observed, one short model call runs, and one action is taken. Multi-step work, search and navigation hand back to the usual desktop or browser path. Messages, speech or forwards to a named person, and payments or transfers skip the fast path so the slow path can check the recipient. With `access: ask`, the fast path may only open an app.
 
 The model works from a screenshot of the window plus a list of its controls with positions, through a helper (`lib/ui.js`) that its programs import. For apps with a poor accessibility tree, the session's model therefore needs image input.
 
@@ -135,13 +141,16 @@ A desktop turn may only use `cua_run_code`, and programs that import other modul
 
 | Data | Goes to |
 | --- | --- |
-| Microphone audio | Pause detection runs in the page. Only finished sentences are sent to the DSH host, which passes them to the recogniser: the host service (DeepSeek cloud or local, see above) or `asr.endpoint` |
+| Microphone audio | Pause detection runs in the page. Finished sentences are sent to the DSH host, which passes them to the recogniser: the host service (DeepSeek cloud or local, see above) or `asr.endpoint`. With speculative recognition on, the partial sentence at a 250 ms pause is uploaded too |
 | Instructions and recent history | The model provider configured in DSH |
 | Page URL, title, text snapshot, and labels and typed text from earlier steps | The same model provider |
+| Window titles and control text seen by the fast path | The model configured for the plugin (`model.provider` / `model.model`, otherwise the DSH default model) |
 | Desktop instructions and program output, such as app lists and accessibility trees | The model selected in the session that runs them; both are stored in that session's history |
 | Screenshots of the operated window | The same session model; DSH stores them in its attachment storage |
 
-Both browser backends hide the values of password, payment card (marked by `autocomplete`) and one-time-code fields in snapshots. Any other sensitive text on a page or screen is sent to the model as is.
+Both browser backends hide the values of password, payment card (marked by `autocomplete`) and one-time-code fields in snapshots. Any other sensitive text on a page or screen is sent to the model as is. The fast path sends the current window's control text to the configured model; that text is treated as untrusted data.
+
+After each instruction the panel shows a compact timing, for example `1.3s · 识别 0.3 · 决策 0.6 · 执行 0.2`. `VoiceState.timings` keeps the last 20 numeric records and no text.
 
 In the default `launch` mode the browser uses its own profile at `$DSH_HOME/realtime-voice/chromium` (normally `~/.dsh/realtime-voice/chromium`), and sign-ins made there are kept. In `attach` mode it controls your running browser, with its sign-ins. ego lite is your own ego browser.
 
@@ -151,7 +160,7 @@ In the default `launch` mode the browser uses its own profile at `$DSH_HOME/real
 | --- | --- | --- |
 | `target` | `auto` | `auto`, `chromium`, `ego`, `desktop` |
 | `access` | `full` | `full` never asks; `ask` applies `confirm.*` |
-| `vad.silenceMs` | `800` | Pause that ends a sentence, 200–3000 |
+| `vad.silenceMs` | `500` | Pause that ends a sentence, 200–3000 |
 | `vad.minSpeechMs` | `250` | Shorter sounds are ignored, 50–2000 |
 | `vad.maxSegmentMs` | `30000` | Longer speech is cut, 5000–110000 |
 | `vad.speechThreshold` | `0.5` | Speech probability that starts a sentence, 0.1–0.95 |
@@ -160,8 +169,9 @@ In the default `launch` mode the browser uses its own profile at `$DSH_HOME/real
 | `asr.apiKeyEnv` | `DEEPSEEK_API_KEY` | Environment variable that holds the key |
 | `asr.timeoutMs` | `20000` | Direct API timeout |
 | `asr.mockText` | `""` | Text returned by `mock` |
+| `asr.speculative` | `true` | Recognise early after a 250 ms pause. Cloud recognition is billed by duration, so a discarded early pass is billed twice |
 | `model.provider`, `model.model` | `""` | Set both, or the DSH default model is used |
-| `model.reasoningEffort` | `""` | Empty keeps the default |
+| `model.reasoningEffort` | `""` | Empty uses the lowest effort the model lists (`off`, else `none` / `minimal` / `low`); an unsupported value is omitted |
 | `model.timeoutMs` | `45000` | Per model call |
 | `model.maxTokens` | `2048` | Per model call |
 | `loop.maxSteps` | `15` | Model steps per instruction, 1–60 |
@@ -178,6 +188,7 @@ In the default `launch` mode the browser uses its own profile at `$DSH_HOME/real
 | `chromium.headless` | `false` | No window |
 | `ego.command` | `""` | Path of `ego-browser`; empty searches `PATH` and `~/.local/bin` |
 | `ego.timeoutMs` | `30000` | Per ego call |
+| `desktop.reasoningEffort` | `low` | Reasoning effort of the desktop turn. Empty leaves the session selection alone. The default is `low`, not `off`, because this turn checks message recipients |
 | `registerTools` | `true` | Offer the two Agent tools |
 
 To override, add to `$DSH_HOME/profiles/<name>/cordis.patch.yml`:
@@ -204,7 +215,7 @@ A patch replaces the whole `config` of the row; it does not merge with an earlie
 | "choose a default model in DSH" | Select a default model, or set `model.provider` and `model.model` |
 | Browser not found | Install Chrome or Edge, or set `chromium.executablePath` |
 | ego not detected | Set `ego.command` |
-| Each step takes many seconds | Mostly model latency. For the browser, set `model.provider` and `model.model` to a fast one that supports tool calls, with a low `model.reasoningEffort`. For desktop apps, the session's model matters, not `model.*` |
+| Each step takes many seconds | Mostly model latency. For the browser, set `model.provider` and `model.model` to a fast one that supports tool calls, with a low `model.reasoningEffort`. For desktop apps, the turn uses `desktop.reasoningEffort` (`low` by default); empty keeps the session's current effort |
 | Desktop unavailable | macOS or Windows; an open, idle session with Computer Use on |
 | Actions wait while nobody speaks | Background noise is being heard as speech; raise `vad.speechThreshold` |
 | Sentences cut in two | Move the pause slider up |

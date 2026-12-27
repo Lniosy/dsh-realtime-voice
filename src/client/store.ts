@@ -21,6 +21,8 @@ function savedSilence(): number | null {
 }
 
 export class VoiceClient {
+  constructor(private readonly openMic: typeof openMicrophone = openMicrophone) {}
+
   private state: ClientState = { voice: null, connected: false, mic: 'off', heard: false, silenceMs: savedSilence(), error: null }
   private readonly listeners = new Set<() => void>()
   private events: EventSource | undefined
@@ -64,25 +66,28 @@ export class VoiceClient {
     this.listeners.clear()
   }
 
-  private async post(path: string, body: unknown): Promise<void> {
+  private speculation: { id: string; ok: boolean } | undefined
+  private pauseStarted = 0
+
+  private async post(path: string, body: unknown, headers: Record<string, string> = {}): Promise<unknown> {
     const audio = body instanceof Uint8Array
     const response = await fetch(`${BASE_PATH}/api/${path}`, {
-      method: 'POST', headers: { 'content-type': audio ? 'audio/wav' : 'application/json' },
+      method: 'POST', headers: { 'content-type': audio ? 'audio/wav' : 'application/json', ...headers },
       body: audio ? body as Uint8Array<ArrayBuffer> : JSON.stringify(body),
     })
-    if (response.ok) return
-    const detail = await response.json().catch(() => null) as { error?: string } | null
-    throw new Error(detail?.error ?? `HTTP ${response.status}`)
+    const payload = await response.json().catch(() => null) as { error?: string; fallback?: boolean } | null
+    if (response.ok) return payload
+    throw new Error(payload?.error ?? `HTTP ${response.status}`)
   }
 
   private send(path: string, body: unknown): void {
-    this.outbox = this.outbox.then(() => this.post(path, body)).catch((error: unknown) => { this.fail(error) })
+    this.outbox = this.outbox.then(() => this.post(path, body)).then(() => {}).catch((error: unknown) => { this.fail(error) })
   }
 
   private fail(error: unknown): void { this.set({ error: error instanceof Error ? error.message : String(error) }) }
 
   private settings(): VadSettings {
-    const vad = this.state.voice?.vad ?? { silenceMs: 800, minSpeechMs: 250, maxSegmentMs: 30_000, speechThreshold: 0.5 }
+    const vad = this.state.voice?.vad ?? { silenceMs: 500, minSpeechMs: 250, maxSegmentMs: 30_000, speechThreshold: 0.5 }
     return { ...vad, silenceMs: this.state.silenceMs ?? vad.silenceMs }
   }
 
@@ -92,13 +97,48 @@ export class VoiceClient {
     this.opening = opening
     this.set({ mic: 'starting', error: null })
     try {
-      const microphone = await openMicrophone(this.settings(), {
+      const speculative = this.state.voice?.speculative !== false
+      const microphone = await this.openMic(this.settings(), {
         onSpeechStart: () => { this.set({ heard: true }); this.send('speech', { event: 'start' }) },
-        onDiscard: () => { this.set({ heard: false }); this.send('speech', { event: 'discard' }) },
-        onSentence: (wav) => { this.set({ heard: false }); this.send('audio', wav) },
+        onDiscard: () => {
+          this.set({ heard: false })
+          if (this.speculation) this.send('speech', { event: 'drop', id: this.speculation.id })
+          this.speculation = undefined
+          this.send('speech', { event: 'discard' })
+        },
+        onSentence: (wav) => {
+          this.set({ heard: false })
+          const pauseMs = this.settings().silenceMs
+          this.outbox = this.outbox.then(() => this.post('audio', wav, { 'x-pause-ms': String(pauseMs) })).then(() => {}).catch((error: unknown) => { this.fail(error) })
+        },
+        onSpeculative: (wav) => {
+          const spec = { id: crypto.randomUUID(), ok: false }
+          this.speculation = spec
+          this.pauseStarted = Date.now()
+          this.outbox = this.outbox.then(async () => {
+            await this.post('audio', wav, { 'x-speculate-id': spec.id })
+            spec.ok = true
+          }).catch(() => { spec.ok = false })
+        },
+        onSpeculativeDrop: () => {
+          const spec = this.speculation
+          this.speculation = undefined
+          if (spec) this.send('speech', { event: 'drop', id: spec.id })
+        },
+        onSpeculativeCommit: (wav) => {
+          this.set({ heard: false })
+          const spec = this.speculation
+          const pauseMs = this.pauseStarted === 0 ? this.settings().silenceMs : Date.now() - this.pauseStarted + 250
+          this.speculation = undefined
+          this.outbox = this.outbox.then(async () => {
+            if (!spec?.ok) { await this.post('audio', wav, { 'x-pause-ms': String(pauseMs) }); return }
+            const result = await this.post('speech', { event: 'commit', id: spec.id, pauseMs }) as { fallback?: boolean } | null
+            if (result?.fallback) await this.post('audio', wav, { 'x-pause-ms': String(pauseMs) })
+          }).catch((error: unknown) => { this.fail(error) })
+        },
         onLevel: (level) => { this.levelListener?.(level) },
         onEnded: () => { this.set({ error: 'mic-ended' }); void this.stopMic() },
-      }, opening.signal)
+      }, opening.signal, speculative)
       if (opening.signal.aborted) { await microphone.close(); return }
       this.microphone = microphone
       microphone.configure(this.settings())

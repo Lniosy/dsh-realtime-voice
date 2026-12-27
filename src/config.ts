@@ -12,6 +12,7 @@ export interface Config {
     apiKeyEnv: string
     timeoutMs: number
     mockText: string
+    speculative: boolean
   }
   model: { provider: string; model: string; reasoningEffort: string; timeoutMs: number; maxTokens: number }
   loop: { maxSteps: number; maxSnapshotChars: number }
@@ -25,6 +26,7 @@ export interface Config {
     headless: boolean
   }
   ego: { command: string; timeoutMs: number }
+  desktop: { reasoningEffort: string }
   registerTools: boolean
 }
 
@@ -34,7 +36,7 @@ export const Config: Schema<Config> = Schema.object({
   access: Schema.union(['full', 'ask'] as const).default('full')
     .description('full acts without any prompt, including sending, deleting and paying, and grants DSH app access for the session. ask applies the confirm rules.'),
   vad: Schema.object({
-    silenceMs: Schema.natural().min(200).max(3000).default(800).description('Pause that ends a sentence, in milliseconds.'),
+    silenceMs: Schema.natural().min(200).max(3000).default(500).description('Pause that ends a sentence, in milliseconds.'),
     minSpeechMs: Schema.natural().min(50).max(2000).default(250).description('Shorter sounds are ignored.'),
     maxSegmentMs: Schema.natural().min(5000).max(110_000).default(30_000).description('Longer speech is cut at this length.'),
     speechThreshold: Schema.number().min(0.1).max(0.95).default(0.5).description('Speech probability that starts a sentence.'),
@@ -46,11 +48,13 @@ export const Config: Schema<Config> = Schema.object({
     apiKeyEnv: Schema.string().default('DEEPSEEK_API_KEY').description('Name of the environment variable holding the key.'),
     timeoutMs: Schema.natural().min(1000).default(20_000),
     mockText: Schema.string().default('').description('Transcript returned by the mock provider.'),
+    speculative: Schema.boolean().default(true)
+      .description('Upload a sentence after a 250 ms pause and recognise it before the sentence ends. Cloud recognition is billed by duration, so a dropped pause is billed twice.'),
   }),
   model: Schema.object({
     provider: Schema.string().default('').description('Empty follows the default model of DSH.'),
     model: Schema.string().default(''),
-    reasoningEffort: Schema.string().default('').description('Empty uses the provider default; use the lowest value the model supports.'),
+    reasoningEffort: Schema.string().default('').description('Empty uses the lowest effort the chosen model lists (off, else none, minimal or low).'),
     timeoutMs: Schema.natural().min(1000).default(45_000),
     maxTokens: Schema.natural().min(128).default(2048),
   }),
@@ -76,6 +80,10 @@ export const Config: Schema<Config> = Schema.object({
   ego: Schema.object({
     command: Schema.string().default('').description('Path of ego-browser. Empty searches PATH and ~/.local/bin.'),
     timeoutMs: Schema.natural().min(1000).default(30_000),
+  }),
+  desktop: Schema.object({
+    reasoningEffort: Schema.string().default('low')
+      .description('Reasoning effort of the desktop turn. Empty leaves the session selection alone. Default low, not off: this turn checks message recipients.'),
   }),
   registerTools: Schema.boolean().default(true).description('Offer realtime_voice_status and realtime_voice_run to Agents.'),
 }) as unknown as Schema<Config>

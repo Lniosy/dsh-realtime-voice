@@ -88,14 +88,27 @@ export function registerRoutes(ctx: Context, controller: VoiceController): void 
   route('/api/audio', async (req, res) => {
     const wav = await readBody(req, 'audio/wav', MAX_AUDIO_BYTES)
     try { wavSeconds(wav) } catch (error) { throw new HttpError(400, errorText(error)) }
-    void controller.submitAudio(wav)
+    const speculate = req.headers['x-speculate-id']
+    const pause = Number(req.headers['x-pause-ms'] ?? 0)
+    if (typeof speculate === 'string' && speculate !== '') controller.speculate(speculate, wav)
+    else void controller.submitAudio(wav, Number.isFinite(pause) ? pause : 0)
     json(res, 202, { ok: true })
   })
   route('/api/speech', async (req, res) => {
-    const { event } = await readJson(req)
+    const body = await readJson(req)
+    const { event } = body
     if (event === 'start') controller.speechStart()
     else if (event === 'discard') controller.speechDiscard()
-    else throw new HttpError(400, 'Unknown speech event')
+    else if (event === 'drop') {
+      if (typeof body.id !== 'string' || body.id === '') throw new HttpError(400, 'id is required')
+      controller.dropSpeculative(body.id)
+    } else if (event === 'commit') {
+      if (typeof body.id !== 'string' || body.id === '') throw new HttpError(400, 'id is required')
+      const pauseMs = typeof body.pauseMs === 'number' && Number.isFinite(body.pauseMs) ? body.pauseMs : 0
+      const fallback = controller.commitSpeculative(body.id, pauseMs)
+      json(res, 200, { ok: true, fallback })
+      return
+    } else throw new HttpError(400, 'Unknown speech event')
     json(res, 200, { ok: true })
   })
   route('/api/text', async (req, res) => {

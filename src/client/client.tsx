@@ -99,7 +99,7 @@ export function apply(ctx: Context): void {
       client.say(draft)
       setDraft('')
     }
-    const silence = state.silenceMs ?? voice?.vad.silenceMs ?? 800
+    const silence = state.silenceMs ?? voice?.vad.silenceMs ?? 500
     const usesDesktop = voice?.target === 'desktop' || voice?.target === 'auto'
     const problems = voice ? [
       voice.capabilities.asr.available ? null : `${t('asr')}: ${voice.capabilities.asr.detail}`,

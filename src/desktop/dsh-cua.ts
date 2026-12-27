@@ -7,14 +7,14 @@
  * saved grants and native cleanup with DSH.
  */
 import type { Context } from '@deepseek-ai/cordis'
-import type { Agent } from '@deepseek-ai/dsh-agent'
+import type { Agent, ModelSelection } from '@deepseek-ai/dsh-agent'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import type {} from '@deepseek-ai/dsh-session'
 import type {} from '@deepseek-ai/dsh-tools'
 import type { AskUserQuestionAnswer, AskUserQuestionItem } from '@deepseek-ai/dsh-user-questions/types'
 import type { DesktopHooks, DesktopRunner } from '../agent/loop.ts'
 import type { Capability, ConfirmRequest, SessionChoice } from '../protocol.ts'
-import { VoiceError, clip, errorText, redact, stripThinking } from '../util.ts'
+import { VoiceError, abortable, clip, errorText, redact, stripThinking } from '../util.ts'
 import { ElementLabels, describeOperation, judgeOperation, leavesComputerUse, type DesktopOperation } from './policy.ts'
 
 const TOOL = 'cua_run_code'
@@ -77,7 +77,8 @@ export class DesktopBackend implements DesktopRunner {
   private active: ActiveTurn | undefined
 
   constructor(private readonly ctx: Context, private readonly sessionId: () => string | null,
-    private readonly askInPanel: AskInPanel, private readonly platform: NodeJS.Platform = process.platform) {
+    private readonly askInPanel: AskInPanel, private readonly platform: NodeJS.Platform = process.platform,
+    private readonly reasoningEffort = 'low') {
     ctx.on('agent/inbox/claimed', ({ agent, message, turn }) => {
       if (this.active?.agent === agent && this.active.messageId === message.id) this.active.turn = turn
     })
@@ -211,13 +212,21 @@ export class DesktopBackend implements DesktopRunner {
     const { promise, resolve } = Promise.withResolvers<TurnEnd>()
     const active: ActiveTurn = { agent, messageId: message.id, instruction, hooks, signal, labels: new ElementLabels(), trusted: false, turn: undefined, text: '', refused: undefined, end: resolve }
     this.active = active
+    let sent = false
     const onAbort = (): void => {
+      // Until the message is queued, anything running in this session belongs to the user.
+      if (!sent) return
       // An instruction that never started must not run later. The session was idle, so its inbox holds nothing else.
       agent.cancel({ kind: 'user' }, { keepInbox: active.turn !== undefined })
       if (active.turn === undefined) resolve({ kind: 'stopped' })
     }
     signal.addEventListener('abort', onAbort, { once: true })
+    let restore: (() => void) | undefined
     try {
+      restore = await this.lowerEffort(agent, signal)
+      signal.throwIfAborted()
+      if (agent.status !== 'idle') throw new VoiceError('SESSION_BUSY', '所选会话正在运行，请等待或选择其他会话 / the selected session is busy', true)
+      sent = true
       agent.followup(message)
       const end = await promise
       signal.throwIfAborted()
@@ -226,9 +235,40 @@ export class DesktopBackend implements DesktopRunner {
       if (end.kind === 'failed') throw new VoiceError('DESKTOP_FAILED', `会话执行失败 / the session failed: ${errorText(end.message)}`, true)
       return redact(clip(active.text, 2000)) || '完成 / done'
     } finally {
+      restore?.()
       signal.removeEventListener('abort', onAbort)
       if (this.active === active) this.active = undefined
     }
+  }
+
+  /** Lower this turn's effort when the session model lists it. Failures leave the session alone. */
+  private async lowerEffort(agent: Agent, signal: AbortSignal): Promise<(() => void) | undefined> {
+    if (this.reasoningEffort === '') return undefined
+    const model = (agent as Agent & { model?: { current?: () => Readonly<ModelSelection> | undefined; select?: (selection: Readonly<ModelSelection>) => void } }).model
+    if (!model || typeof model.current !== 'function' || typeof model.select !== 'function') return undefined
+    try {
+      const previous = model.current()
+      if (!previous) return undefined
+      const llm = this.ctx.get('llm') as { resolveModelInfo?(provider: string, id: string): Promise<{ reasoning?: { efforts: readonly { id: unknown }[] } }> } | undefined
+      if (!llm?.resolveModelInfo) return undefined
+      // Looking up a model may use the network; a slow answer must not delay the task it is meant to speed up.
+      const info = await abortable(llm.resolveModelInfo(previous.provider, previous.model), AbortSignal.any([signal, AbortSignal.timeout(1000)]))
+      const declared = info.reasoning?.efforts.map(effort => String(effort.id))
+      if (!declared?.includes(this.reasoningEffort) || agent.status !== 'idle') return undefined
+      const order = ['off', 'none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']
+      const now = previous.reasoningEffort === undefined ? Infinity : order.indexOf(String(previous.reasoningEffort))
+      if (now !== -1 && now <= order.indexOf(this.reasoningEffort)) return undefined
+      const next: ModelSelection = { provider: previous.provider, model: previous.model, reasoningEffort: this.reasoningEffort as ModelSelection['reasoningEffort'] }
+      model.select(next)
+      return () => {
+        try {
+          const current = model.current?.()
+          if (current && current.provider === next.provider && current.model === next.model && current.reasoningEffort === next.reasoningEffort) {
+            model.select?.(previous)
+          }
+        } catch { /* A restore failure must not hide the turn result. */ }
+      }
+    } catch { return undefined }
   }
 }
 
