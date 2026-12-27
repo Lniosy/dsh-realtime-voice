@@ -52,7 +52,6 @@ interface Run {
 interface Speculation {
   readonly id: string
   readonly wav: Uint8Array
-  readonly controller: AbortController
   readonly recognition: Promise<string>
   dropped: boolean
   settled: boolean
@@ -257,18 +256,16 @@ export class VoiceController {
     if (this.deps.config.asr.speculative === false) return
     if (this.inflight > 0) return
     this.prefetchView()
-    const controller = new AbortController()
-    const onStop = (): void => { controller.abort(this.epoch.signal.reason) }
-    this.epoch.signal.addEventListener('abort', onStop, { once: true })
+    const { signal } = this.epoch
     this.inflight++
-    const recognition = this.deps.recognizer.transcribe(wav, controller.signal)
-    const spec: Speculation = { id, wav, controller, recognition, dropped: false, settled: false, failed: false, halted: false, text: '' }
+    const recognition = this.deps.recognizer.transcribe(wav, signal)
+    const spec: Speculation = { id, wav, recognition, dropped: false, settled: false, failed: false, halted: false, text: '' }
     this.speculation = spec
     recognition.then((text) => {
       spec.settled = true
       spec.text = text
       this.inflight--
-      if (spec.dropped || controller.signal.aborted) return
+      if (spec.dropped || signal.aborted) return
       if (STOP.test(bare(text))) { spec.halted = true; this.rememberCancelled(id); this.command(text) }
     }, () => {
       spec.settled = true
@@ -436,7 +433,10 @@ export class VoiceController {
       if (wantFast && fast) {
         const access = this.access
         const confirmRules = access === 'full' ? { browser: 'never', desktop: 'never' } as const : this.deps.config.confirm
+        const waited = performance.now()
         const cached = await this.cachedView()
+        clock.observeMs += performance.now() - waited
+        signal.throwIfAborted()
         const apps = fast.apps(signal)
         apps.catch(() => { /* runFast awaits this; abort may throw first. */ })
         const desktop = this.deps.desktop.status().available ? this.deps.desktop : undefined

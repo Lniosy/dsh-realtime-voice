@@ -206,6 +206,8 @@ test('abort cancels the turn and waits for it to end; an unstarted instruction i
   const early = host()
   const stop = new AbortController()
   const pending = make(early).run('x', hooks(), stop.signal)
+  pending.catch(() => {})
+  await followed(early)
   stop.abort(new Error('interrupted'))
   await assert.rejects(pending, /interrupted/)
   assert.deepEqual(early.cancels, [[{ kind: 'user' }, { keepInbox: false }]])
@@ -272,6 +274,39 @@ test('effort switching failures do not prevent the desktop turn, and agents with
   await followed(plain)
   plain.claim(); plain.say('也好'); plain.end()
   assert.equal(await second, '也好')
+})
+
+test('a session that already thinks less than low is not raised', async () => {
+  const h = host()
+  const selects: unknown[] = []
+  Object.assign(h.target, { model: { current: () => ({ provider: 'p', model: 'm', reasoningEffort: 'off' }), select: (next: unknown) => { selects.push(next) } } })
+  ;(h.ctx as unknown as { get: (key: string) => unknown }).get = ((original) => (key: string) =>
+    key === 'llm' ? { resolveModelInfo: async () => ({ reasoning: { efforts: [{ id: 'off' }, { id: 'low' }, { id: 'high' }] } }) } : original(key)
+  )(h.ctx.get.bind(h.ctx))
+  const result = make(h).run('x', hooks(), live())
+  await followed(h)
+  h.claim(); h.say('ok'); h.end()
+  assert.equal(await result, 'ok')
+  assert.deepEqual(selects, [])
+})
+
+test('stopping while the model is looked up neither cancels the session nor queues the message', async () => {
+  const h = host()
+  let cancels = 0
+  let followups = 0
+  Object.assign(h.target, {
+    cancel: () => { cancels++ }, followup: () => { followups++ },
+    model: { current: () => ({ provider: 'p', model: 'm', reasoningEffort: 'high' }), select: () => { assert.fail('must not select') } },
+  })
+  ;(h.ctx as unknown as { get: (key: string) => unknown }).get = ((original) => (key: string) =>
+    key === 'llm' ? { resolveModelInfo: () => new Promise(() => {}) } : original(key)
+  )(h.ctx.get.bind(h.ctx))
+  const stop = new AbortController()
+  const result = make(h).run('x', hooks(), stop.signal)
+  await settle()
+  stop.abort(new Error('stopped'))
+  await assert.rejects(result, /stopped/)
+  assert.deepEqual([cancels, followups], [0, 0])
 })
 
 test('an empty desktop reasoningEffort leaves the session selection alone', async () => {

@@ -14,7 +14,7 @@ import type {} from '@deepseek-ai/dsh-tools'
 import type { AskUserQuestionAnswer, AskUserQuestionItem } from '@deepseek-ai/dsh-user-questions/types'
 import type { DesktopHooks, DesktopRunner } from '../agent/loop.ts'
 import type { Capability, ConfirmRequest, SessionChoice } from '../protocol.ts'
-import { VoiceError, clip, errorText, redact, stripThinking } from '../util.ts'
+import { VoiceError, abortable, clip, errorText, redact, stripThinking } from '../util.ts'
 import { ElementLabels, describeOperation, judgeOperation, leavesComputerUse, type DesktopOperation } from './policy.ts'
 
 const TOOL = 'cua_run_code'
@@ -212,7 +212,10 @@ export class DesktopBackend implements DesktopRunner {
     const { promise, resolve } = Promise.withResolvers<TurnEnd>()
     const active: ActiveTurn = { agent, messageId: message.id, instruction, hooks, signal, labels: new ElementLabels(), trusted: false, turn: undefined, text: '', refused: undefined, end: resolve }
     this.active = active
+    let sent = false
     const onAbort = (): void => {
+      // Until the message is queued, anything running in this session belongs to the user.
+      if (!sent) return
       // An instruction that never started must not run later. The session was idle, so its inbox holds nothing else.
       agent.cancel({ kind: 'user' }, { keepInbox: active.turn !== undefined })
       if (active.turn === undefined) resolve({ kind: 'stopped' })
@@ -220,8 +223,10 @@ export class DesktopBackend implements DesktopRunner {
     signal.addEventListener('abort', onAbort, { once: true })
     let restore: (() => void) | undefined
     try {
-      restore = await this.lowerEffort(agent)
+      restore = await this.lowerEffort(agent, signal)
       signal.throwIfAborted()
+      if (agent.status !== 'idle') throw new VoiceError('SESSION_BUSY', '所选会话正在运行，请等待或选择其他会话 / the selected session is busy', true)
+      sent = true
       agent.followup(message)
       const end = await promise
       signal.throwIfAborted()
@@ -237,7 +242,7 @@ export class DesktopBackend implements DesktopRunner {
   }
 
   /** Lower this turn's effort when the session model lists it. Failures leave the session alone. */
-  private async lowerEffort(agent: Agent): Promise<(() => void) | undefined> {
+  private async lowerEffort(agent: Agent, signal: AbortSignal): Promise<(() => void) | undefined> {
     if (this.reasoningEffort === '') return undefined
     const model = (agent as Agent & { model?: { current?: () => Readonly<ModelSelection> | undefined; select?: (selection: Readonly<ModelSelection>) => void } }).model
     if (!model || typeof model.current !== 'function' || typeof model.select !== 'function') return undefined
@@ -246,9 +251,13 @@ export class DesktopBackend implements DesktopRunner {
       if (!previous) return undefined
       const llm = this.ctx.get('llm') as { resolveModelInfo?(provider: string, id: string): Promise<{ reasoning?: { efforts: readonly { id: unknown }[] } }> } | undefined
       if (!llm?.resolveModelInfo) return undefined
-      const info = await llm.resolveModelInfo(previous.provider, previous.model)
+      // Looking up a model may use the network; a slow answer must not delay the task it is meant to speed up.
+      const info = await abortable(llm.resolveModelInfo(previous.provider, previous.model), AbortSignal.any([signal, AbortSignal.timeout(1000)]))
       const declared = info.reasoning?.efforts.map(effort => String(effort.id))
-      if (!declared?.includes(this.reasoningEffort) || previous.reasoningEffort === this.reasoningEffort) return undefined
+      if (!declared?.includes(this.reasoningEffort) || agent.status !== 'idle') return undefined
+      const order = ['off', 'none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']
+      const now = previous.reasoningEffort === undefined ? Infinity : order.indexOf(String(previous.reasoningEffort))
+      if (now !== -1 && now <= order.indexOf(this.reasoningEffort)) return undefined
       const next: ModelSelection = { provider: previous.provider, model: previous.model, reasoningEffort: this.reasoningEffort as ModelSelection['reasoningEffort'] }
       model.select(next)
       return () => {

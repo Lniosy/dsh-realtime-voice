@@ -26,6 +26,8 @@ test('open matching tolerates polite words and rejects leftovers', () => {
   assert.equal(skipFastPath('给张三发消息'), true)
   assert.equal(skipFastPath('发消息给张三'), true)
   assert.equal(skipFastPath('发给张三'), true)
+  assert.equal(skipFastPath('把这个发送给张三'), true)
+  assert.equal(skipFastPath('转发给李四'), true)
   assert.equal(skipFastPath('告诉张三开会'), true)
   assert.equal(skipFastPath('回复张三'), true)
   assert.equal(skipFastPath('通知李四'), true)

@@ -8,7 +8,7 @@ import type { ActionSchema } from './actions.ts'
 const FAST_MAX_TOKENS = 256
 const VIEW_FRESH_MS = 1500
 const OPEN = /^(?:(?:很好|好的|不错|谢谢|thanks|thankyou|ok|okay|请|麻烦你?|帮我|能不能|可以|请你|please|couldyou))*(?:打开|切到|切换到|启动|开启|open|launch|switchto|start)(?:一下)?(?:我的|the|my)?(.+?)(?:一下|吧|please)*$/i
-const MESSAGE = /给.+[发说转]|发给|发消息给|跟.+说|对.+说|告诉|回复|通知|\b(send|message|text|tell)\b.+\b(to|him|her|them)\b|\b(message|text|tell)\s+\S+/i
+const MESSAGE = /给.+[发说转]|[发转].*给|跟.+说|对.+说|告诉|回复|通知|\b(send|message|text|tell)\b.+\b(to|him|her|them)\b|\b(message|text|tell)\s+\S+/i
 const PAY = /付款|支付|转账|汇款|付钱|充值|提现|\b(pay|payment|transfer|wire)\b/i
 
 const TOOLS: readonly ActionSchema[] = [
@@ -255,9 +255,9 @@ export async function runFast(instruction: string, access: Access, fast: FastDes
     }
     timing.actMs = performance.now() - actAt
     return { kind: 'done', message: '完成 / done', acted: true, timing }
-  } catch (error) {
+  } catch {
     if (signal.aborted) throw signal.reason
-    if (fallthrough(error)) return fallback(false)
+    // Failed actions are settled above, so only reading, deciding or parsing can end here.
     return fallback(false)
   }
 }
