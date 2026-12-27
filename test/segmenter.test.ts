@@ -63,6 +63,40 @@ test('reset reports an announced sentence as discarded', async () => {
   assert.deepEqual(log, ['start', 'discard'])
 })
 
+test('a 250 ms pause speculates, speech resumes drops, and silenceMs commits', async () => {
+  const log: string[] = []
+  const segmenter = new Segmenter(FRAME, { ...vad, silenceMs: 500 }, {
+    onSpeechStart: () => log.push('start'), onDiscard: () => log.push('discard'),
+    onSegment: () => log.push('segment'), onSpeculative: () => log.push('spec'),
+    onSpeculativeDrop: () => log.push('drop'), onSpeculativeCommit: () => log.push('commit'),
+  })
+  const feed = async (probability: number, ms: number): Promise<void> => {
+    for (let i = 0; i < Math.round(ms / 32); i++) await segmenter.push(probability, new Float32Array(FRAME).fill(probability))
+  }
+  await feed(0.9, 600); await feed(0, 260)
+  assert.deepEqual(log, ['start', 'spec'])
+  await feed(0.9, 400); await feed(0, 260)
+  assert.deepEqual(log, ['start', 'spec', 'drop', 'spec'])
+  await feed(0, 300)
+  assert.deepEqual(log, ['start', 'spec', 'drop', 'spec', 'commit'])
+})
+
+test('sentences longer than 15 s are not speculated', async () => {
+  const log: string[] = []
+  const segmenter = new Segmenter(FRAME, { ...vad, silenceMs: 500, maxSegmentMs: 30_000 }, {
+    onSpeechStart: () => log.push('start'), onDiscard: () => log.push('discard'),
+    onSegment: () => log.push('segment'), onSpeculative: () => log.push('spec'),
+    onSpeculativeCommit: () => log.push('commit'),
+  })
+  const feed = async (probability: number, ms: number): Promise<void> => {
+    for (let i = 0; i < Math.round(ms / 32); i++) await segmenter.push(probability, new Float32Array(FRAME).fill(probability))
+  }
+  await feed(0.9, 15_200); await feed(0, 260)
+  assert.deepEqual(log, ['start'])
+  await feed(0, 300)
+  assert.deepEqual(log, ['start', 'segment'])
+})
+
 test('WAV round trip and rejection of other bytes', () => {
   const wav = encodeWav(new Float32Array(16_000).fill(2))
   assert.equal(wavSeconds(wav), 1)

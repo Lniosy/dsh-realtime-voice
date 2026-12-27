@@ -45,7 +45,7 @@ test('audio is not sent over plain HTTP to other machines', () => {
   assert.throws(() => createDeepSeekRecognizer({ endpoint: 'http://asr.test/', apiKeyEnv: 'K', timeoutMs: 1 }), /https/)
 })
 
-const config = { provider: 'auto', endpoint: 'https://api.deepseek.com/v1/tools/asr', apiKeyEnv: 'DSH_VOICE_TEST_UNSET', timeoutMs: 50, mockText: '测试' } as const
+const config = { provider: 'auto', endpoint: 'https://api.deepseek.com/v1/tools/asr', apiKeyEnv: 'DSH_VOICE_TEST_UNSET', timeoutMs: 50, mockText: '测试', speculative: true } as const
 const host = (phase: string) => ({
   snapshot: () => ({ providers: [{ id: 'sensevoice-local', name: 'SenseVoice', preparation: { phase } }], selection: { mode: 'auto', providerId: 'sensevoice-local', language: 'auto' } }),
   resolve: (request: unknown) => request, transcribe: () => Promise.resolve({ text: '本地结果', audioSeconds: 1, inferenceSeconds: 1 }),

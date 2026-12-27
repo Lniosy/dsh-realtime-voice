@@ -53,6 +53,17 @@ export interface VadSettings {
   readonly speechThreshold: number
 }
 
+/** Per-instruction timings. No transcript or window text is stored here. */
+export interface InstructionTiming {
+  readonly path: string
+  readonly pauseMs: number
+  readonly recognitionMs: number
+  readonly observeMs: number
+  readonly decideMs: number
+  readonly actMs: number
+  readonly totalMs: number
+}
+
 /** Complete state pushed to every panel after each change. */
 export interface VoiceState {
   readonly phase: Phase
@@ -70,4 +81,8 @@ export interface VoiceState {
     readonly desktop: Capability
   }
   readonly vad: VadSettings
+  /** When true, the panel may upload a sentence early and later commit or drop it. */
+  readonly speculative: boolean
+  /** Last 20 instruction timings, without any spoken or observed text. */
+  readonly timings: readonly InstructionTiming[]
 }

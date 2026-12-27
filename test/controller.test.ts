@@ -41,7 +41,7 @@ function setup(t: TestContext, decide: (request: DecideRequest, signal: AbortSig
   const controller = new VoiceController({
     config: { target: 'auto', access: options.access ?? 'ask', vad, loop: { maxSteps: 5, maxSnapshotChars: 1000 },
       confirm: { browser: 'risky', desktop: 'risky', byVoice: false, timeoutMs: 2000, ...options.confirm },
-      asr: { provider: 'mock', endpoint: '', apiKeyEnv: '', timeoutMs: 1, mockText: '' } },
+      asr: { provider: 'mock', endpoint: '', apiKeyEnv: '', timeoutMs: 1, mockText: '', speculative: true } },
     recognizer: { status: () => yes, transcribe: async (bytes, signal) => {
       const { text, delay } = JSON.parse(Buffer.from(bytes).toString()) as { text: string; delay: number }
       await sleep(delay, signal)

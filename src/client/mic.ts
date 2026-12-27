@@ -1,4 +1,4 @@
-/** Always-on microphone: Silero VAD in the page, sentences out as WAV. Audio leaves the page only as a finished sentence. */
+/** Always-on microphone: Silero VAD in the page, sentences out as WAV. A 250 ms pause may upload the sentence early. */
 import { MicVAD } from '@ricky0123/vad-web'
 import { BASE_PATH, type VadSettings } from '../protocol.ts'
 import { Segmenter } from '../voice/segmenter.ts'
@@ -11,6 +11,9 @@ export interface MicEvents {
   onSpeechStart(): void
   onDiscard(): void
   onSentence(wav: Uint8Array<ArrayBuffer>): void
+  onSpeculative?(wav: Uint8Array<ArrayBuffer>): void
+  onSpeculativeDrop?(): void
+  onSpeculativeCommit?(wav: Uint8Array<ArrayBuffer>): void
   onLevel(probability: number): void
   /** The device disappeared or the system revoked access. */
   onEnded(): void
@@ -21,7 +24,7 @@ export interface Microphone {
   close(): Promise<void>
 }
 
-export async function openMicrophone(settings: VadSettings, events: MicEvents, signal: AbortSignal): Promise<Microphone> {
+export async function openMicrophone(settings: VadSettings, events: MicEvents, signal: AbortSignal, speculative = true): Promise<Microphone> {
   const devices = (navigator as Partial<Navigator>).mediaDevices
   if (!devices) throw new DOMException('Microphone access needs HTTPS or localhost', 'SecurityError')
   const stream = await devices.getUserMedia({ audio: AUDIO, video: false })
@@ -34,7 +37,10 @@ export async function openMicrophone(settings: VadSettings, events: MicEvents, s
       onSpeechStart: () => { if (live) events.onSpeechStart() },
       onDiscard: () => { if (live) events.onDiscard() },
       onSegment: (samples) => { if (live) events.onSentence(encodeWav(samples)) },
-    })
+      onSpeculative: (samples) => { if (live) events.onSpeculative?.(encodeWav(samples)) },
+      onSpeculativeDrop: () => { if (live) events.onSpeculativeDrop?.() },
+      onSpeculativeCommit: (samples) => { if (live) events.onSpeculativeCommit?.(encodeWav(samples)) },
+    }, speculative)
     const base = new URL(`${BASE_PATH}/assets/`, document.baseURI).href
     vad = await MicVAD.new({
       model: 'v5', baseAssetPath: base, onnxWASMBasePath: base, startOnLoad: false,
@@ -50,7 +56,7 @@ export async function openMicrophone(settings: VadSettings, events: MicEvents, s
     for (const track of stream.getTracks()) track.addEventListener('ended', () => { if (live) events.onEnded() })
     const opened = vad
     return {
-      configure: (next) => { segmenter.configure(next) },
+      configure: (next) => { segmenter.configure(next, speculative) },
       async close() {
         if (!live) return
         live = false
